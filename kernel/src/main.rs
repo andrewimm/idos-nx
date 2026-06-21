@@ -17,11 +17,13 @@ extern crate alloc;
 
 pub mod acpi;
 pub mod arch;
+pub mod bus;
 pub mod cleanup;
 pub mod collections;
 pub mod config;
 pub mod conman;
 pub mod console;
+pub mod device;
 pub mod exec;
 pub mod executor;
 pub mod files;
