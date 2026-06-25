@@ -10,7 +10,6 @@ use crate::task::switching::get_current_id;
 use super::stack::StackFrame;
 use super::syscall::{FullSavedRegisters, SavedRegisters};
 
-
 /// Triggered when dividing by zero, or when the result is too large to fit in
 /// the destination register.
 #[no_mangle]
@@ -128,7 +127,11 @@ pub extern "x86-interrupt" fn page_fault(stack_frame: StackFrame, error: u32) {
                 let sf_ptr = &stack_frame as *const StackFrame as *const u32;
                 core::ptr::read_volatile(sf_ptr.add(3))
             };
-            crate::kprint!("SEGFAULT AT IP: {:#010X} (Access {:#010X}) [out-of-bounds]\n", eip, address);
+            crate::kprint!(
+                "SEGFAULT AT IP: {:#010X} (Access {:#010X}) [out-of-bounds]\n",
+                eip,
+                address
+            );
             crate::kprint!("  User ESP: {:#010X}\n", user_esp);
             {
                 let task_lock = crate::task::switching::get_current_task();
@@ -163,7 +166,12 @@ pub extern "x86-interrupt" fn page_fault(stack_frame: StackFrame, error: u32) {
 
         // All other cases (accessing an unmapped section, writing a read-only
         // segment, etc) should cause a segfault.
-        crate::kprint!("SEGFAULT AT IP: {:#010X} (Access {:#010X}) [err={:#X}]\n", eip, address, error);
+        crate::kprint!(
+            "SEGFAULT AT IP: {:#010X} (Access {:#010X}) [err={:#X}]\n",
+            eip,
+            address,
+            error
+        );
         {
             let task_lock = crate::task::switching::get_current_task();
             let task = task_lock.read();
@@ -404,14 +412,65 @@ pub extern "C" fn _gpf_exception_inner(
                 (err << 16) | idos_api::compat::DPMI_EXIT_FAULT
             };
             exit_dpmi(
-                stack_frame, registers, exit_reason,
-                saved_ds, saved_es, saved_fs, saved_gs,
+                stack_frame,
+                registers,
+                exit_reason,
+                saved_ds,
+                saved_es,
+                saved_fs,
+                saved_gs,
             );
         }
     }
 
     if stack_frame.eip >= 0xc0000000 {
         crate::kprintln!("Kernel GPF");
+        let err_code = *err_code;
+        crate::kprintln!("Error code: {:#010X}", err_code);
+
+        let eax = registers.eax;
+        let ebx = registers.ebx;
+        let ecx = registers.ecx;
+        let edx = registers.edx;
+        let esi = registers.esi;
+        let edi = registers.edi;
+        let ebp = registers.ebp;
+        let eip = stack_frame.eip;
+
+        crate::kprintln!(
+            "Registers:\nEAX={:#010X} EBX={:#010X}\nECX={:#010X} EDX={:#010X}\nESI={:#010X} EDI={:#010X}\nEBP={:#010X}\nEIP={:#010X}\n",
+            eax, ebx, ecx, edx, esi, edi, ebp, eip
+        );
+
+        let cs = stack_frame.cs;
+        let ds = unsafe {
+            let mut seg: u16;
+            asm!("mov {:x}, ds", out(reg) seg);
+            seg
+        };
+        let es = unsafe {
+            let mut seg: u16;
+            asm!("mov {:x}, es", out(reg) seg);
+            seg
+        };
+        let fs = unsafe {
+            let mut seg: u16;
+            asm!("mov {:x}, fs", out(reg) seg);
+            seg
+        };
+        let gs = unsafe {
+            let mut seg: u16;
+            asm!("mov {:x}, gs", out(reg) seg);
+            seg
+        };
+        crate::kprintln!(
+            "Segments:\nCS={:#06X} DS={:#06X} ES={:#06X} FS={:#06X} GS={:#06X}\n",
+            cs,
+            ds,
+            es,
+            fs,
+            gs
+        );
     }
     let current_task_id = get_current_id();
     crate::kprintln!("Terminate task {:?}", current_task_id);

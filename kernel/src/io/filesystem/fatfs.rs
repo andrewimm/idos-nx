@@ -51,7 +51,7 @@ fn try_mount_userspace(drive_letter: &str, dev_name: &str) -> bool {
 /// Launch a block device driver from a flat binary loaded by the bootloader.
 /// Sets up pipes, sends IRQ number, and waits for the driver to signal ready.
 pub fn launch_block_driver(boot_info: (u32, u32)) {
-    use crate::exec::{exec_flat_binary};
+    use crate::exec::exec_flat_binary;
     use crate::task::actions::handle::create_task;
 
     let (phys_addr, file_size) = boot_info;

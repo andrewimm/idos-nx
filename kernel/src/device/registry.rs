@@ -16,7 +16,7 @@ pub struct DeviceRegistry {
 }
 
 impl DeviceRegistry {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             next_id: NodeId::new(1),
             nodes: BTreeMap::new(),

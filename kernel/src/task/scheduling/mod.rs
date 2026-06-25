@@ -3,7 +3,7 @@
 //! LAPIC, tick counting), but all runnable tasks live in one global queue.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use alloc::collections::VecDeque;
 use spin::Mutex;
@@ -30,8 +30,7 @@ use super::{
 static GLOBAL_WORK_QUEUE: Mutex<VecDeque<WorkItem>> = Mutex::new(VecDeque::new());
 
 /// Pointers to all CPUScheduler instances, for collecting per-CPU stats.
-static CPU_SCHEDULERS: Mutex<alloc::vec::Vec<SchedulerPtr>> =
-    Mutex::new(alloc::vec::Vec::new());
+static CPU_SCHEDULERS: Mutex<alloc::vec::Vec<SchedulerPtr>> = Mutex::new(alloc::vec::Vec::new());
 
 /// Wrapper around a raw pointer to CPUScheduler that is Send+Sync.
 /// Safety: CPUScheduler instances are allocated once per CPU and never freed.
@@ -180,7 +179,9 @@ pub fn create_cpu_scheduler(
         scheduler.has_lapic = has_lapic;
         scheduler.load_gdt();
 
-        CPU_SCHEDULERS.lock().push(SchedulerPtr(scheduler_ptr as *const CPUScheduler));
+        CPU_SCHEDULERS
+            .lock()
+            .push(SchedulerPtr(scheduler_ptr as *const CPUScheduler));
     }
 
     if has_lapic {
@@ -205,9 +206,23 @@ pub fn create_cpu_scheduler(
 
 /// Get the CPUScheduler instance for the current CPU
 pub fn get_cpu_scheduler() -> &'static mut CPUScheduler {
+    /*
+    let old_gs = unsafe {
+        let old: u16;
+        asm!("mov {}, gs", out(reg) old);
+        old
+    };
+    crate::kprintln!("Old GS: {:#x}", old_gs);
+    let old_ds = unsafe {
+        let old: u16;
+        asm!("mov {}, ds", out(reg) old);
+        old
+    };
+    crate::kprintln!("Old DS: {:#x}", old_ds);
+    */
     // GS shouldn't be set here, but it's getting overridden by userspace
-    // programs. We should probably set it whenever entering the kernel, or
-    // when switching tasks.
+    // programs. We should probably set it whenever entering the kernel, at
+    // the same place where we restore DS
     unsafe {
         let raw_addr: u32;
         asm!(

@@ -7,12 +7,18 @@ use super::resource::DeviceResource;
 pub struct NodeId(u32);
 
 impl NodeId {
-    pub fn new(id: u32) -> Self {
+    pub const fn new(id: u32) -> Self {
         Self(id)
     }
 
     pub fn next(&self) -> Self {
         Self(self.0 + 1)
+    }
+}
+
+impl Default for NodeId {
+    fn default() -> Self {
+        Self(0)
     }
 }
 

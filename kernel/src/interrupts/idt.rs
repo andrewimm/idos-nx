@@ -1,5 +1,4 @@
 use super::exceptions;
-use super::ipi;
 use super::stack::StackFrame;
 use crate::arch::segment::SegmentSelector;
 use core::arch::asm;
@@ -33,6 +32,8 @@ extern "x86-interrupt" {
     fn syscall_handler(frame: StackFrame) -> ();
     fn gpf_exception(frame: StackFrame, error: u32) -> ();
     fn debug_exception(frame: StackFrame) -> ();
+
+    fn pit_cascade(frame: StackFrame) -> ();
 }
 
 /// An IDT Entry tells the x86 CPU how to handle an interrupt.
@@ -185,7 +186,7 @@ pub unsafe fn init_idt() {
     IDT[0x3f].set_handler(pic_irq_f);
 
     // Inter-process interrupts are sent to the top vectors
-    IDT[0xf0].set_handler(ipi::pit_cascade);
+    IDT[0xf0].set_handler(pit_cascade);
 
     IDTR.load();
 }

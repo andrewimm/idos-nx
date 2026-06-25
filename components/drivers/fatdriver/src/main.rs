@@ -24,10 +24,12 @@ use idos_api::io::error::{IoError, IoResult};
 use idos_api::io::file::{FileStatus, FileType};
 use idos_api::io::sync::{close_sync, io_sync, open_sync, read_sync, write_sync};
 use idos_api::io::Handle;
-use idos_sdk::log::SysLogger;
 use idos_api::ipc::Message;
-use idos_api::syscall::io::{create_file_handle, create_message_queue_handle, driver_io_complete, register_fs};
+use idos_api::syscall::io::{
+    create_file_handle, create_message_queue_handle, driver_io_complete, register_fs,
+};
 use idos_api::syscall::time::get_system_time;
+use idos_sdk::log::SysLogger;
 
 /// DiskIO implementation backed by IDOS block device syscalls
 struct IdosDiskIO {
@@ -89,24 +91,14 @@ impl AsyncDriver for IdosFatDriver {
             .map_err(fat_error_to_io_error)
     }
 
-    fn read(
-        &mut self,
-        file_ref: DriverFileReference,
-        buffer: &mut [u8],
-        offset: u32,
-    ) -> IoResult {
+    fn read(&mut self, file_ref: DriverFileReference, buffer: &mut [u8], offset: u32) -> IoResult {
         self.log.log("read");
         self.inner
             .read(*file_ref, buffer, offset)
             .map_err(fat_error_to_io_error)
     }
 
-    fn write(
-        &mut self,
-        file_ref: DriverFileReference,
-        buffer: &[u8],
-        offset: u32,
-    ) -> IoResult {
+    fn write(&mut self, file_ref: DriverFileReference, buffer: &[u8], offset: u32) -> IoResult {
         self.log.log("write");
         self.inner
             .write(*file_ref, buffer, offset)
@@ -115,19 +107,11 @@ impl AsyncDriver for IdosFatDriver {
 
     fn close(&mut self, file_ref: DriverFileReference) -> IoResult {
         self.log.log("close");
-        self.inner
-            .close(*file_ref)
-            .map_err(fat_error_to_io_error)
+        self.inner.close(*file_ref).map_err(fat_error_to_io_error)
     }
 
-    fn stat(
-        &mut self,
-        file_ref: DriverFileReference,
-        status: &mut FileStatus,
-    ) -> IoResult {
-        let info = self.inner
-            .stat(*file_ref)
-            .map_err(fat_error_to_io_error)?;
+    fn stat(&mut self, file_ref: DriverFileReference, status: &mut FileStatus) -> IoResult {
+        let info = self.inner.stat(*file_ref).map_err(fat_error_to_io_error)?;
         status.byte_size = info.byte_size;
         status.file_type = match info.file_type {
             FileTypeInfo::File => FileType::File as u32,
@@ -150,7 +134,9 @@ impl AsyncDriver for IdosFatDriver {
     }
 
     fn rename(&mut self, old_path: &str, new_path: &str) -> IoResult {
-        self.inner.rename(old_path, new_path).map_err(fat_error_to_io_error)
+        self.inner
+            .rename(old_path, new_path)
+            .map_err(fat_error_to_io_error)
     }
 
     fn create_mapping(&mut self, path: &str) -> Result<DriverMappingToken, IoError> {
@@ -201,15 +187,20 @@ pub extern "C" fn main() {
     let drive_letter_len = len_buf[0] as usize;
     let mut drive_letter_buf: [u8; 8] = [0; 8];
     let _ = read_sync(args_reader, &mut drive_letter_buf[..drive_letter_len], 0);
-    let drive_letter = unsafe { core::str::from_utf8_unchecked(&drive_letter_buf[..drive_letter_len]) };
+    let drive_letter =
+        unsafe { core::str::from_utf8_unchecked(&drive_letter_buf[..drive_letter_len]) };
 
     // Read device name from pipe
     let _ = read_sync(args_reader, &mut len_buf, 0);
     let dev_name_length = len_buf[0] as usize;
     let mut dev_name_buffer: [u8; 5 + 8] = [0; 5 + 8];
     dev_name_buffer[0..5].copy_from_slice("DEV:\\".as_bytes());
-    let dev_name_len =
-        5 + read_sync(args_reader, &mut dev_name_buffer[5..(5 + dev_name_length)], 0).unwrap() as usize;
+    let dev_name_len = 5 + read_sync(
+        args_reader,
+        &mut dev_name_buffer[5..(5 + dev_name_length)],
+        0,
+    )
+    .unwrap() as usize;
     let _ = close_sync(args_reader);
 
     let dev_name = unsafe { core::str::from_utf8_unchecked(&dev_name_buffer[..dev_name_len]) };

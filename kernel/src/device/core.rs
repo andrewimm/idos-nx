@@ -19,7 +19,7 @@ pub struct DeviceCore {
 }
 
 impl DeviceCore {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             registry: DeviceRegistry::new(),
             root_id: None,

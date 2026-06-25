@@ -86,15 +86,30 @@ pic_irq_core:
     push esi
     push edi
 
-    # Push pointers for _handle_pic_interrupt(&StackFrame, irq, &SavedRegisters)
+    # Capture &SavedRegisters
     mov ebx, esp
-    push ebx                    # arg3: &SavedRegisters (= ESP after pushing 7 regs)
+
+    # Set DS and ES to something the kernel can use without faulting
+    mov eax, ds
+    push eax
+    mov eax, es
+    push eax
+    mov eax, 0x10
+    mov ds, eax
+    mov es, eax
+
+    push ebx                    # arg3: &SavedRegisters (= ESP after pushing the 7 registers)
     push dword ptr [ebx + 7*4]  # arg2: irq number (by value)
     lea eax, [ebx + 7*4 + 4]
     push eax                    # arg1: &StackFrame
 
     call _handle_pic_interrupt
     add esp, 12
+
+    pop eax                     # restore the interrupted context's segments
+    mov es, eax
+    pop eax
+    mov ds, eax
 
     pop edi
     pop esi

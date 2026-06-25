@@ -1,6 +1,10 @@
 use core::arch::global_asm;
 
-use idos_api::{compat::VMRegisters, io::{AsyncOp, WakeBatchParams}, ipc::Message};
+use idos_api::{
+    compat::VMRegisters,
+    io::{AsyncOp, WakeBatchParams},
+    ipc::Message,
+};
 
 use crate::{
     io::handle::Handle,
@@ -31,12 +35,31 @@ syscall_handler:
     push ebp
     push esi
     push edi
+
+    # Capture &SavedRegisters in a GPR
     mov ebx, esp
+
+    # Save the caller's data segments and load kernel selectors. Userspace
+    # programs must have a different DS than the kernel data segment, so we
+    # store the caller's value on the stack and set it to something the kernel
+    # can actually use without faulting.
+    mov eax, ds
+    push eax
+    mov eax, es
+    push eax
+    mov eax, 0x10
+    mov ds, eax
+    mov es, eax
+
     push ebx
 
     call _syscall_inner
 
-    add esp, 4
+    add esp, 4 # pop the pointer we stored
+    pop eax
+    mov es, eax
+    pop eax
+    mov ds, eax
     pop edi
     pop esi
     pop ebp
@@ -318,9 +341,8 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
             let request_id = registers.ebx;
             let return_value = if registers.ecx & 0x80000000 != 0 {
                 // error
-                let io_error =
-                    idos_api::io::error::IoError::try_from(registers.ecx & 0x7fffffff)
-                        .unwrap_or(idos_api::io::error::IoError::Unknown);
+                let io_error = idos_api::io::error::IoError::try_from(registers.ecx & 0x7fffffff)
+                    .unwrap_or(idos_api::io::error::IoError::Unknown);
                 Err(io_error)
             } else {
                 Ok(registers.ecx)
@@ -536,9 +558,9 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
             let query_ptr = registers.ebx as *mut idos_api::syscall::pci::PciDeviceQuery;
             let query = unsafe { &mut *query_ptr };
             let devices = crate::hardware::pci::get_bus_devices();
-            let found = devices.iter().find(|dev| {
-                dev.vendor_id == query.vendor_id && dev.device_id == query.device_id
-            });
+            let found = devices
+                .iter()
+                .find(|dev| dev.vendor_id == query.vendor_id && dev.device_id == query.device_id);
             match found {
                 Some(dev) => {
                     query.bus = dev.bus;
@@ -575,17 +597,15 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
             // Returns: eax = vaddr, ebx = paddr
             let size = registers.ebx;
             match map_memory(None, size, MemoryBacking::IsaDma) {
-                Ok(vaddr) => {
-                    match crate::task::paging::page_on_demand(vaddr) {
-                        Some(paddr) => {
-                            registers.eax = vaddr.into();
-                            registers.ebx = paddr.into();
-                        }
-                        None => {
-                            registers.eax = 0xffff_ffff;
-                        }
+                Ok(vaddr) => match crate::task::paging::page_on_demand(vaddr) {
+                    Some(paddr) => {
+                        registers.eax = vaddr.into();
+                        registers.ebx = paddr.into();
                     }
-                }
+                    None => {
+                        registers.eax = 0xffff_ffff;
+                    }
+                },
                 Err(_e) => {
                     registers.eax = 0xffff_ffff;
                 }
