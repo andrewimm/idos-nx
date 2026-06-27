@@ -1,12 +1,14 @@
 use core::sync::atomic::Ordering;
 
+use idos_api::graphics::types::{ModeInfo, OutputInfo, PixelFormat, Surface};
 use idos_api::io::AsyncOp;
 
 use crate::conman::{register_console_manager, InputBuffer};
 use crate::console::graphics::font::Font;
-use crate::graphics::{get_vbe_mode_info, set_display_start_point, set_vbe_mode, VbeModeInfo};
+use crate::graphics::{create_surface, get_outputs, set_scanout};
 use crate::io::async_io::ASYNC_OP_READ;
 use crate::io::handle::Handle;
+use crate::log::TaggedLogger;
 use crate::memory::address::{PhysicalAddress, VirtualAddress};
 use crate::task::actions::handle::{
     create_file_handle, create_pipe_handles, create_task, open_message_queue, transfer_handle,
@@ -24,8 +26,8 @@ use idos_api::ipc::Message;
 
 use self::graphics::framebuffer::Framebuffer;
 use self::input::{AltAction, KeyAction};
-use self::manager::ConsoleManager;
 use self::manager::topbar::TOP_BAR_HEIGHT;
+use self::manager::ConsoleManager;
 
 struct DragState {
     window_index: u8,
@@ -42,6 +44,8 @@ pub mod manager;
 pub mod graphics;
 
 type ConsoleInputBuffer = InputBuffer<{ crate::conman::INPUT_BUFFER_SIZE }>;
+
+const LOGGER: TaggedLogger = TaggedLogger::new("CONMAN", 37);
 
 pub fn manager_task() -> ! {
     let response_writer = Handle::new(0);
@@ -60,39 +64,52 @@ pub fn manager_task() -> ! {
     let keyboard_buffer = unsafe { &*keyboard_buffer_ptr };
     let mouse_buffer = unsafe { &*(keyboard_buffer_ptr.add(1)) };
 
-    let mut vbe_mode_info: VbeModeInfo = VbeModeInfo::default();
-    get_vbe_mode_info(&mut vbe_mode_info, 0x0115);
-    set_vbe_mode(0x0115);
+    // Graphics driver navigation
+    let gfx_output: OutputInfo = *get_outputs(Some(1)).unwrap().get(0).unwrap();
+    LOGGER.log(format_args!("Got Output {}", gfx_output.id.0));
+    let (gfx_mode_number, gfx_mode_info) =
+        set_scanout(gfx_output.id, 800, 600, PixelFormat::Rgb888).unwrap();
+    LOGGER.log(format_args!(
+        "Mode set: #{:X} {}x{}, format: {}",
+        gfx_mode_number, gfx_mode_info.width, gfx_mode_info.height, gfx_mode_info.format as u32,
+    ));
+    let gfx_surface: Surface = create_surface(
+        gfx_output.id,
+        gfx_mode_info.width,
+        gfx_mode_info.height,
+        gfx_mode_info.format,
+    )
+    .unwrap();
+    LOGGER.log(format_args!(
+        "Allocated surface: {} @ 0x{:08X}",
+        gfx_surface.id.0, gfx_surface.paddr
+    ));
 
-    let framebuffer_bytes = (vbe_mode_info.pitch as u32) * (vbe_mode_info.height as u32);
+    let framebuffer_bytes = gfx_surface.stride * gfx_surface.height;
     let framebuffer_pages = (framebuffer_bytes + 0xfff) / 0x1000;
 
     let graphics_buffer_base = map_memory(
         None,
         0x1000 * framebuffer_pages,
-        MemoryBacking::Direct(PhysicalAddress::new(vbe_mode_info.framebuffer)),
+        MemoryBacking::Direct(PhysicalAddress::new(gfx_surface.paddr)),
     )
     .unwrap();
 
     let mut fb = Framebuffer {
-        width: vbe_mode_info.width,
-        height: vbe_mode_info.height,
-        stride: vbe_mode_info.pitch,
+        width: gfx_surface.width as u16,
+        height: gfx_surface.height as u16,
+        stride: gfx_surface.stride as u16,
         buffer: graphics_buffer_base,
     };
 
-    let bytes_per_pixel = (vbe_mode_info.bpp / 8) as usize;
-    let bytes_per_pixel = if bytes_per_pixel == 0 {
-        1
-    } else {
-        bytes_per_pixel
-    };
+    let bytes_per_pixel = ((gfx_surface.format.bpp() + 7) / 8).max(1) as usize;
+    LOGGER.log(format_args!("Bytes per pixel: {}", bytes_per_pixel));
 
     {
         let buffer = fb.get_buffer_mut();
-        for row in 0..vbe_mode_info.height as usize {
-            let offset = row * vbe_mode_info.pitch as usize;
-            for col in 0..vbe_mode_info.width as usize {
+        for row in 0..gfx_surface.height as usize {
+            let offset = row * gfx_surface.stride as usize;
+            for col in 0..gfx_surface.width as usize {
                 let color: u32 = if (row ^ col) & 2 == 0 {
                     0x000000
                 } else {
@@ -111,8 +128,8 @@ pub fn manager_task() -> ! {
     let console_font =
         graphics::font::psf::PsfFont::from_file("C:\\TERM14.PSF").expect("Failed to load font");
 
-    let mut mouse_x = vbe_mode_info.width as u32 / 2;
-    let mut mouse_y = vbe_mode_info.height as u32 / 2;
+    let mut mouse_x = gfx_surface.width / 2;
+    let mut mouse_y = gfx_surface.height / 2;
     let mut mouse_read: [u8; 3] = [0, 0, 0];
     let mut mouse_read_index = 0;
 
@@ -141,12 +158,15 @@ pub fn manager_task() -> ! {
     compositor.add_window(con2);
 
     // Set initial window name from the first console's title
-    compositor.topbar_state.set_window_name(conman.consoles[0].title.as_bytes());
+    compositor
+        .topbar_state
+        .set_window_name(conman.consoles[0].title.as_bytes());
 
     // Initialize clock
     {
         let dt = crate::time::system::Timestamp::now().to_datetime();
-        dt.time.print_short_to_buffer(&mut compositor.topbar_state.clock_text);
+        dt.time
+            .print_short_to_buffer(&mut compositor.topbar_state.clock_text);
     }
     let mut last_clock_update = crate::time::system::get_monotonic_ms();
 
@@ -193,7 +213,8 @@ pub fn manager_task() -> ! {
                                 AltAction::CycleFocus => {
                                     let count = compositor.window_count();
                                     if count > 0 {
-                                        compositor.focused_window = (compositor.focused_window + 1) % count;
+                                        compositor.focused_window =
+                                            (compositor.focused_window + 1) % count;
                                         conman.current_console = compositor.focused_console();
                                         compositor.force_redraw = true;
                                     }
@@ -236,15 +257,15 @@ pub fn manager_task() -> ! {
                 let mouse_y_next = mouse_y as i32 - dy as i32;
                 if mouse_x_next < 0 {
                     mouse_x = 0;
-                } else if mouse_x_next >= vbe_mode_info.width as i32 {
-                    mouse_x = vbe_mode_info.width as u32 - 1;
+                } else if mouse_x_next >= gfx_surface.width as i32 {
+                    mouse_x = gfx_surface.width as u32 - 1;
                 } else {
                     mouse_x = mouse_x_next as u32;
                 }
                 if mouse_y_next < 0 {
                     mouse_y = 0;
-                } else if mouse_y_next >= vbe_mode_info.height as i32 {
-                    mouse_y = vbe_mode_info.height as u32 - 1;
+                } else if mouse_y_next >= gfx_surface.height as i32 {
+                    mouse_y = gfx_surface.height as u32 - 1;
                 } else {
                     mouse_y = mouse_y_next as u32;
                 }
@@ -256,13 +277,15 @@ pub fn manager_task() -> ! {
         let current_hover = compositor.hit_map.test(mouse_x as u16, mouse_y as u16);
         if current_hover != prev_hover {
             // Force window redraw when hovering over/off window buttons or scroll arrows
-            let was_interactive = matches!(prev_hover,
-                Some(manager::hit::HitTarget::WindowButton(..)) |
-                Some(manager::hit::HitTarget::ScrollArrow(..))
+            let was_interactive = matches!(
+                prev_hover,
+                Some(manager::hit::HitTarget::WindowButton(..))
+                    | Some(manager::hit::HitTarget::ScrollArrow(..))
             );
-            let is_interactive = matches!(current_hover,
-                Some(manager::hit::HitTarget::WindowButton(..)) |
-                Some(manager::hit::HitTarget::ScrollArrow(..))
+            let is_interactive = matches!(
+                current_hover,
+                Some(manager::hit::HitTarget::WindowButton(..))
+                    | Some(manager::hit::HitTarget::ScrollArrow(..))
             );
             if was_interactive || is_interactive {
                 compositor.force_redraw = true;
@@ -365,16 +388,22 @@ pub fn manager_task() -> ! {
         let now_ms = crate::time::system::get_monotonic_ms();
         if now_ms - last_clock_update >= 10_000 {
             let dt = crate::time::system::Timestamp::now().to_datetime();
-            dt.time.print_short_to_buffer(&mut compositor.topbar_state.clock_text);
+            dt.time
+                .print_short_to_buffer(&mut compositor.topbar_state.clock_text);
             last_clock_update = now_ms;
         }
 
         // Check if any console is in graphics mode
-        let any_graphics = conman.consoles.iter().any(|c| c.terminal.graphics_buffer.is_some());
+        let any_graphics = conman
+            .consoles
+            .iter()
+            .any(|c| c.terminal.graphics_buffer.is_some());
 
         // Update topbar with the focused console's title
         if let Some(console) = conman.consoles.get(conman.current_console) {
-            compositor.topbar_state.set_window_name(console.title.as_bytes());
+            compositor
+                .topbar_state
+                .set_window_name(console.title.as_bytes());
         }
 
         if compositor.is_dragging() {
@@ -389,10 +418,15 @@ pub fn manager_task() -> ! {
             // Normal render path
             let mouse_moved = mouse_x != prev_mouse_x || mouse_y != prev_mouse_y;
             let any_gfx_dirty = conman.consoles.iter().any(|c| {
-                c.terminal.graphics_buffer.as_ref()
+                c.terminal
+                    .graphics_buffer
+                    .as_ref()
                     .map_or(false, |gb| gb.read_dirty_rect().is_some())
             });
-            let any_dirty = mouse_moved || any_gfx_dirty || compositor.force_redraw || conman.consoles.iter().any(|c| c.dirty);
+            let any_dirty = mouse_moved
+                || any_gfx_dirty
+                || compositor.force_redraw
+                || conman.consoles.iter().any(|c| c.dirty);
 
             if any_dirty {
                 compositor.render(mouse_x as u16, mouse_y as u16, &mut conman, &console_font);

@@ -178,6 +178,7 @@ fn log_syscall(registers: &FullSavedRegisters) {
         0x60 => "query pci device",
         0x61 => "enable pci bus master",
         0x62 => "map dma memory",
+        0x71 => "submit graphics command",
         0xffff => "internal debug",
         _ => "unknown",
     };
@@ -551,6 +552,47 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
             registers.eax = ts.as_u32();
         }
 
+        0x50 => {
+            // register filesystem driver
+            // ebx = pointer to name string, ecx = name length
+            let name_ptr = registers.ebx as *const u8;
+            let name_len = registers.ecx as usize;
+            let name = unsafe {
+                core::str::from_utf8_unchecked(core::slice::from_raw_parts(name_ptr, name_len))
+            };
+            let caller_id = crate::task::switching::get_current_id();
+            let driver_id = crate::io::filesystem::install_task_fs(name, caller_id);
+            registers.eax = *driver_id;
+        }
+        0x51 => {
+            // register device driver
+            // ebx = pointer to name string, ecx = name length
+            let name_ptr = registers.ebx as *const u8;
+            let name_len = registers.ecx as usize;
+            let name = unsafe {
+                core::str::from_utf8_unchecked(core::slice::from_raw_parts(name_ptr, name_len))
+            };
+            let caller_id = crate::task::switching::get_current_id();
+            let driver_id = crate::io::filesystem::install_task_dev(name, caller_id, 0);
+            registers.eax = *driver_id;
+        }
+        0x52 => {
+            // register network device
+            // ebx = path_ptr, ecx = path_len, edx = mac_ptr (6 bytes)
+            let path_ptr = registers.ebx as *const u8;
+            let path_len = registers.ecx as usize;
+            let mac_ptr = registers.edx as *const u8;
+            let path = unsafe {
+                core::str::from_utf8_unchecked(core::slice::from_raw_parts(path_ptr, path_len))
+            };
+            let mac: [u8; 6] = unsafe {
+                let slice = core::slice::from_raw_parts(mac_ptr, 6);
+                [slice[0], slice[1], slice[2], slice[3], slice[4], slice[5]]
+            };
+            crate::net::resident::register_network_device(path, mac);
+            registers.eax = 0;
+        }
+
         0x60 => {
             // query PCI device
             // ebx = pointer to PciDeviceQuery struct
@@ -612,45 +654,9 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
             }
         }
 
-        0x50 => {
-            // register filesystem driver
-            // ebx = pointer to name string, ecx = name length
-            let name_ptr = registers.ebx as *const u8;
-            let name_len = registers.ecx as usize;
-            let name = unsafe {
-                core::str::from_utf8_unchecked(core::slice::from_raw_parts(name_ptr, name_len))
-            };
-            let caller_id = crate::task::switching::get_current_id();
-            let driver_id = crate::io::filesystem::install_task_fs(name, caller_id);
-            registers.eax = *driver_id;
-        }
-        0x51 => {
-            // register device driver
-            // ebx = pointer to name string, ecx = name length
-            let name_ptr = registers.ebx as *const u8;
-            let name_len = registers.ecx as usize;
-            let name = unsafe {
-                core::str::from_utf8_unchecked(core::slice::from_raw_parts(name_ptr, name_len))
-            };
-            let caller_id = crate::task::switching::get_current_id();
-            let driver_id = crate::io::filesystem::install_task_dev(name, caller_id, 0);
-            registers.eax = *driver_id;
-        }
-        0x52 => {
-            // register network device
-            // ebx = path_ptr, ecx = path_len, edx = mac_ptr (6 bytes)
-            let path_ptr = registers.ebx as *const u8;
-            let path_len = registers.ecx as usize;
-            let mac_ptr = registers.edx as *const u8;
-            let path = unsafe {
-                core::str::from_utf8_unchecked(core::slice::from_raw_parts(path_ptr, path_len))
-            };
-            let mac: [u8; 6] = unsafe {
-                let slice = core::slice::from_raw_parts(mac_ptr, 6);
-                [slice[0], slice[1], slice[2], slice[3], slice[4], slice[5]]
-            };
-            crate::net::resident::register_network_device(path, mac);
-            registers.eax = 0;
+        0x71 => {
+            // submit graphics command
+            panic!("placeholder");
         }
 
         0xffff => {

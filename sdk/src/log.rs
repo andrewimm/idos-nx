@@ -1,5 +1,6 @@
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use core::fmt;
@@ -9,7 +10,7 @@ use idos_api::syscall::io::{append_io_op, create_file_handle};
 
 struct InFlightLog {
     _message: String,
-    op: AsyncOp,
+    op: Box<AsyncOp>,
 }
 
 /// Asynchronous logger that writes to a LOG:\ endpoint.
@@ -47,7 +48,7 @@ impl SysLogger {
         self.drain_completed();
 
         let message = String::from(msg);
-        let op = write_op(message.as_bytes(), 0);
+        let op = Box::new(write_op(message.as_bytes(), 0));
         append_io_op(self.handle, &op, None);
         self.queue.push_back(InFlightLog {
             _message: message,
@@ -61,7 +62,7 @@ impl SysLogger {
         let message = format(args);
         self.drain_completed();
 
-        let op = write_op(message.as_bytes(), 0);
+        let op = Box::new(write_op(message.as_bytes(), 0));
         append_io_op(self.handle, &op, None);
         self.queue.push_back(InFlightLog {
             _message: message,

@@ -101,4 +101,81 @@ impl VMRegisters {
         self.edx &= 0xffff0000;
         self.edx |= dx as u32;
     }
+
+    /// If the vm registers are currently pointing to a privileged instruction,
+    /// this function will emulate it and update the registers.
+    /// Calls to enter_8086 return if a privileged instruction is encountered.
+    /// The host program can handle any operations that have special meaning,
+    /// and then call this method to emulate any other instructions and avoid
+    /// repeating code.
+    /// Returns true if it actually emulated an instruction, false if the
+    /// instruction didn't match the emulation set.
+    pub fn handle_privileged_instruction(&mut self) -> bool {
+        let op_ptr = ((self.cs << 4) + self.eip) as *const u8;
+        unsafe {
+            let opcode = *op_ptr;
+            match opcode {
+                0x9c => {
+                    // PUSHF
+                    self.esp = self.esp.wrapping_sub(2) & 0xffff;
+                    let stack_addr = ((self.ss << 4) + self.esp) as *mut u16;
+                    core::ptr::write_volatile(stack_addr, self.eflags as u16);
+                    self.eip += 1;
+                    true
+                }
+                0x9d => {
+                    // POPF
+                    let stack_addr = ((self.ss << 4) + self.esp) as *const u16;
+                    let flags = core::ptr::read_volatile(stack_addr) as u32;
+                    self.esp = self.esp.wrapping_add(2) & 0xffff;
+                    // preserve vm flag and iopl, update the rest
+                    self.eflags = (self.eflags & 0xfff2_0000) | (flags & 0x0000_ffff);
+                    self.eip += 1;
+                    true
+                }
+                0xcd => {
+                    // INT nn
+                    // no-op if not handled by the host
+                    self.eip += 2;
+                    true
+                }
+                0xcf => {
+                    // IRET
+                    let stack_addr = ((self.ss << 4) + self.esp) as *const u16;
+                    let new_ip = core::ptr::read_volatile(stack_addr) as u32;
+                    self.esp = self.esp.wrapping_add(2) & 0xffff;
+
+                    let new_cs = core::ptr::read_volatile(stack_addr.add(1)) as u32;
+                    self.esp = self.esp.wrapping_add(2) & 0xffff;
+
+                    let new_flags = core::ptr::read_volatile(stack_addr.add(2)) as u32;
+                    self.esp = self.esp.wrapping_add(2) & 0xffff;
+
+                    self.eip = new_ip;
+                    self.cs = new_cs;
+                    self.eflags = (self.eflags & 0xfff2_0000) | (new_flags & 0x0000_ffff);
+                    true
+                }
+                0xf4 => {
+                    // HLT
+                    // no-op if not handled by the host
+                    self.eip += 1;
+                    true
+                }
+                0xfa => {
+                    // CLI
+                    self.eflags &= !0x200; // clear IF
+                    self.eip += 1;
+                    true
+                }
+                0xfb => {
+                    // STI
+                    self.eflags |= 0x200; // set IF
+                    self.eip += 1;
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
 }
