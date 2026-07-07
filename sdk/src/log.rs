@@ -70,6 +70,14 @@ impl SysLogger {
         });
     }
 
+    pub fn flush(&mut self) {
+        self.drain_completed();
+        while !self.queue.is_empty() {
+            // Busy wait until all writes are complete
+            self.drain_completed();
+        }
+    }
+
     fn drain_completed(&mut self) {
         while let Some(front) = self.queue.front() {
             if front.op.is_complete() {

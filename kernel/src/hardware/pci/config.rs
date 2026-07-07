@@ -55,6 +55,14 @@ pub fn add_device(devices: &mut Vec<PciDevice>, bus: u8, device: u8, function: u
             crate::kprint!(" |    BAR{}: {}\n", i, bar);
         }
     }
+    let caps = device.get_capabilities();
+    if !caps.is_empty() {
+        crate::kprint!(" |    Caps: ");
+        for cap in caps {
+            crate::kprint!("{} ", cap);
+        }
+        crate::kprint!("\n");
+    }
     devices.push(device);
 }
 

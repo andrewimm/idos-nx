@@ -1,5 +1,5 @@
-use alloc::string::String;
-use super::config::{write_config_u32, read_config_u32, get_bar};
+use super::config::{get_bar, read_config_u32, write_config_u32};
+use alloc::{string::String, vec::Vec};
 
 #[derive(Clone)]
 pub struct PciDevice {
@@ -53,7 +53,6 @@ impl PciDevice {
 
         let readable_name = Self::get_name(class_code, subclass);
 
-
         Self {
             bus,
             device,
@@ -103,6 +102,27 @@ impl PciDevice {
         // add bit 2, enabling bus mastering
         write_config_u32(self.bus, self.device, self.function, 4, command_status | 4);
     }
+
+    pub fn get_capabilities(&self) -> Vec<u8> {
+        if self.status & 0x10 == 0 {
+            return Vec::new();
+        }
+        let mut cap_pointer = read_config_u32(self.bus, self.device, self.function, 0x34) as u8;
+        let mut caps = Vec::new();
+        while cap_pointer != 0 {
+            if cap_pointer & 3 != 0 {
+                panic!("Unsupported cap pointer offset");
+            }
+            let config_value = read_config_u32(self.bus, self.device, self.function, cap_pointer);
+            let cap_id = config_value & 0xff;
+
+            caps.push(cap_id as u8);
+
+            cap_pointer = (config_value >> 8) as u8;
+        }
+
+        return caps;
+    }
 }
 
 impl core::fmt::Display for PciDevice {
@@ -112,17 +132,10 @@ impl core::fmt::Display for PciDevice {
         } else {
             self.readable_name.as_str()
         };
-        f.write_fmt(
-            format_args!(
-                "{} ({:X}:{:X}:{:X}): {:04X}-{:04X}",
-                name,
-                self.bus,
-                self.device,
-                self.function,
-                self.vendor_id,
-                self.device_id,
-            )
-        )
+        f.write_fmt(format_args!(
+            "{} ({:X}:{:X}:{:X}): {:04X}-{:04X}",
+            name, self.bus, self.device, self.function, self.vendor_id, self.device_id,
+        ))
     }
 }
 
@@ -143,18 +156,13 @@ impl BaseAddressRegister {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0 == 0 ||
-        self.0 == 0xffffffff
+        self.0 == 0 || self.0 == 0xffffffff
     }
 }
 
 impl core::fmt::Display for BaseAddressRegister {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let bar_type = if self.is_io() {
-            "I/O"
-        } else {
-            "Memory"
-        };
+        let bar_type = if self.is_io() { "I/O" } else { "Memory" };
         f.write_fmt(format_args!("{} at {:#010X}", bar_type, self.get_address()))
     }
 }
@@ -177,4 +185,3 @@ pub enum DeviceClass {
     SerialBus = 0xc,
     Wireless = 0xd,
 }
-

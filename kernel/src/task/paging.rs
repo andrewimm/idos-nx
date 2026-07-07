@@ -84,6 +84,12 @@ pub fn page_on_demand(address: VirtualAddress) -> Option<PhysicalAddress> {
                 let offset = i as u32 * 0x1000;
                 current_pagedir_map_explicit(range_start + offset, map_to + offset, flags);
             }
+            // The frame allocator hands out dirty frames, so zero the whole
+            // block before the task sees it. The region is now mapped
+            // contiguously and writable at map_to, so a single memset covers it.
+            unsafe {
+                core::ptr::write_bytes(map_to.as_u32() as *mut u8, 0, page_count * 0x1000);
+            }
             range_start + page_offset
         }
         MemoryBacking::Direct(_paddr) => {

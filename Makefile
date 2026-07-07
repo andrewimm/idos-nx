@@ -22,6 +22,7 @@ netcat := target/i386-idos/release/netcat
 gopher := target/i386-idos/release/gopher
 tonegen := target/i386-idos/release/tonegen
 httpd := target/i386-idos/release/httpd
+virtgpu := target/i386-idos/release/virtio-gpu
 
 kernel_build_flags := --release -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem --target i386-kernel.json
 idos_build_flags := -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem --target ../../i386-idos.json --release
@@ -49,6 +50,7 @@ src_fatdrv := $(shell find components/drivers/fatdriver/src -name '*.rs') compon
 src_e1000 := $(shell find components/drivers/e1000/src -name '*.rs') components/drivers/e1000/Cargo.toml $(src_shared)
 src_floppy := $(shell find components/drivers/floppy/src -name '*.rs') components/drivers/floppy/Cargo.toml $(src_shared)
 src_sb16 := $(shell find components/drivers/sb16/src -name '*.rs') components/drivers/sb16/Cargo.toml $(src_shared)
+src_virtgpu := $(shell find components/drivers/virtio-gpu/src -name '*.rs') components/drivers/virtio-gpu/Cargo.toml $(src_shared)
 src_install := $(shell find components/programs/install/src -name '*.rs') components/programs/install/Cargo.toml $(src_shared)
 
 qemu_flags := -m 64M -drive format=raw,file=$(diskimage) -serial stdio \
@@ -91,7 +93,7 @@ $(userdata): $(colordemo)
 	@mcopy -D o -i $(userdata) userdata/static/*.* ::
 	@mcopy -D o -i $(userdata) $(colordemo) ::COLORS.ELF
 
-bootdisk: $(command) $(diskchk) $(doslayer) $(elfload) $(fatdrv) $(gfx) $(e1000) $(floppy) $(sb16) $(netcat) $(gopher) $(tonegen) $(httpd) $(diskimage) $(userdata) $(bootsector) $(bootbin) $(kernel)
+bootdisk: $(command) $(diskchk) $(doslayer) $(elfload) $(fatdrv) $(gfx) $(e1000) $(floppy) $(sb16) $(virtgpu) $(netcat) $(gopher) $(tonegen) $(httpd) $(diskimage) $(userdata) $(bootsector) $(bootbin) $(kernel)
 	@dd if=$(bootsector) of=$(diskimage) bs=450 count=1 seek=62 skip=62 iflag=skip_bytes oflag=seek_bytes conv=notrunc
 	@mcopy -D o -i $(diskimage) $(bootbin) ::BOOT.BIN
 	@mcopy -D o -i $(diskimage) $(kernel) ::KERNEL.BIN
@@ -104,6 +106,7 @@ bootdisk: $(command) $(diskchk) $(doslayer) $(elfload) $(fatdrv) $(gfx) $(e1000)
 	@mcopy -D o -i $(diskimage) $(e1000) ::E1000.ELF
 	@mcopy -D o -i $(diskimage) $(floppy) ::FLOPPY.ELF
 	@mcopy -D o -i $(diskimage) $(sb16) ::SB16.ELF
+	@mcopy -D o -i $(diskimage) $(virtgpu) ::VIRTGPU.ELF
 	@mcopy -D o -i $(diskimage) $(netcat) ::NETCAT.ELF
 	@mcopy -D o -i $(diskimage) $(gopher) ::GOPHER.ELF
 	@mcopy -D o -i $(diskimage) $(tonegen) ::TONEGEN.ELF
@@ -194,6 +197,10 @@ $(floppy): $(src_floppy)
 
 $(sb16): $(src_sb16)
 	@cd components/drivers/sb16 && \
+	cargo build $(idos_build_flags)
+
+$(virtgpu): $(src_virtgpu)
+	@cd components/drivers/virtio-gpu && \
 	cargo build $(idos_build_flags)
 
 $(tonegen): $(src_tonegen)

@@ -257,7 +257,7 @@ pub fn exec_program(task_id: TaskID, path: &str) -> Result<(), ExecError> {
         task.stack_push_u32(0x20 | 3); // DS
         task.stack_push_u32(0x20 | 3); // SS
         task.stack_push_u32(STACK_TOP); // ESP
-        task.stack_push_u32(0x200); // EFLAGS (IF=1, enable hardware interrupts)
+        task.stack_push_u32((3 << 12) | (1 << 9)); // EFLAGS (IOPL=3, IF=1)
         task.stack_push_u32(0x18 | 3); // CS (user code segment)
         task.stack_push_u32(entry_point); // EIP — loader entry point
         task.stack_push_u32(0); // EDI
@@ -614,8 +614,13 @@ pub fn exec_flat_binary(
     let total_size = (file_size + 0x1000 + 0xFFF) & !0xFFF;
 
     // Map memory for the binary code + data + BSS
-    map_memory_for_task(task_id, Some(load_vaddr), total_size, MemoryBacking::FreeMemory)
-        .map_err(|_| ExecError::MappingFailed)?;
+    map_memory_for_task(
+        task_id,
+        Some(load_vaddr),
+        total_size,
+        MemoryBacking::FreeMemory,
+    )
+    .map_err(|_| ExecError::MappingFailed)?;
 
     // Set up stack
     setup_stack(task_id)?;

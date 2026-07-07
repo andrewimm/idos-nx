@@ -8,6 +8,7 @@ members = [
   "components/drivers/fatdriver",
   "components/drivers/floppy",
   "components/drivers/sb16",
+  "components/drivers/virtio-gpu",
   "components/programs/colordemo",
   "components/programs/command",
   "components/programs/diskchk",
