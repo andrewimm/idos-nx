@@ -304,7 +304,14 @@ pub fn switch() {
         false
     };
 
-    let switch_to_id = loop {
+    // A task that can't be claimed goes back on the queue, so look at each
+    // entry only once.
+    let mut remaining = GLOBAL_WORK_QUEUE.lock().len();
+    let claimed = loop {
+        if remaining == 0 {
+            break None;
+        }
+        remaining -= 1;
         // Pop into a local so the GLOBAL_WORK_QUEUE lock is released before
         // we touch get_task() / GLOBAL_TASK_MAP. Holding both simultaneously
         // inverts the lock order vs. task creation (which holds GLOBAL_TASK_MAP
@@ -312,22 +319,41 @@ pub fn switch() {
         let item = GLOBAL_WORK_QUEUE.lock().pop_front();
         match item {
             Some(WorkItem::Task(id)) => {
-                if let Some(task_lock) = get_task(id) {
-                    if task_lock.read().can_resume() {
-                        break id;
-                    }
+                let Some(task_lock) = get_task(id) else {
+                    continue;
+                };
+                if !task_lock.read().can_resume() {
+                    continue;
+                }
+                if id == current_id {
+                    return;
+                }
+                // A task can be marked as blocked and woken by another core
+                // before its own core has switched away from it. Until its
+                // stack pointer has been saved, it must not be resumed.
+                let stack_pointer = task_lock.read().take_stack_pointer();
+                match stack_pointer {
+                    Some(sp) => break Some((id, sp)),
+                    None => reenqueue_task(id),
                 }
             }
             Some(WorkItem::Tasklet(_)) => panic!("Tasklet isn't supported"),
-            None => {
-                break scheduler.idle_task;
-            }
+            None => break None,
         }
     };
 
-    if current_id == switch_to_id {
-        return;
-    }
+    let (switch_to_id, stack_pointer) = match claimed {
+        Some(found) => found,
+        None => {
+            if current_id == scheduler.idle_task {
+                return;
+            }
+            let stack_pointer = get_task(scheduler.idle_task)
+                .and_then(|idle| idle.read().take_stack_pointer())
+                .expect("Idle task has no saved stack pointer");
+            (scheduler.idle_task, stack_pointer)
+        }
+    };
 
     // Store the outgoing task ID in per-CPU state. After the asm context
     // switch, we'll be on a different stack but the same CPU — read it
@@ -338,7 +364,7 @@ pub fn switch() {
             .store(current_id.into(), Ordering::SeqCst);
     }
 
-    switch_to(switch_to_id);
+    switch_to(switch_to_id, stack_pointer);
 
     // We're now on the resumed task's stack. The outgoing task's state has
     // been fully saved. Safe to let another core run it.

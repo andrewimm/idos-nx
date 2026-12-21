@@ -269,7 +269,6 @@ pub fn current_pagedir_map_explicit(
 }
 
 pub fn current_pagedir_unmap(vaddr: VirtualAddress) -> Option<AllocatedFrame> {
-    super::LOGGER.log(format_args!("Unmapping {:?}", vaddr));
     let dir_index = vaddr.get_page_directory_index();
 
     let _lock = if dir_index >= 768 {
@@ -291,6 +290,10 @@ pub fn current_pagedir_unmap(vaddr: VirtualAddress) -> Option<AllocatedFrame> {
         return None;
     }
     table.get_mut(table_index).clear_present();
+    // Without this, the TLB keeps translating to the old frame. If another
+    // task then maps a new frame at the same address through
+    // ExternalPageDirectory, this task would keep writing to the old one.
+    invalidate_page(vaddr);
     let paddr = table.get(table_index).get_address();
     Some(AllocatedFrame::new(paddr))
 }
@@ -347,7 +350,6 @@ pub fn get_flags_for_region(region: &MemMappedRegion) -> PermissionFlags {
 
 /// Represents the page directory of a separate task
 pub struct ExternalPageDirectory {
-    id: TaskID,
     page_directory_location: PhysicalAddress,
 }
 
@@ -357,7 +359,14 @@ impl ExternalPageDirectory {
         let page_directory_location = task_lock.read().page_directory;
 
         Self {
-            id,
+            page_directory_location,
+        }
+    }
+
+    /// For callers that already hold the task's lock, where `for_task` would
+    /// deadlock.
+    pub fn at(page_directory_location: PhysicalAddress) -> Self {
+        Self {
             page_directory_location,
         }
     }
@@ -408,7 +417,6 @@ impl ExternalPageDirectory {
     }
 
     pub fn unmap(&self, address: VirtualAddress) -> Option<AllocatedFrame> {
-        super::LOGGER.log(format_args!("Unmapping {:?} for {:?}", address, self.id));
         let dir_index = address.get_page_directory_index();
         let table_index = address.get_page_table_index();
 

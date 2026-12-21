@@ -8,6 +8,8 @@ use crate::time::system::{get_system_time, Timestamp};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
+use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use idos_api::io::error::IoResult;
 use idos_api::ipc::Message;
 
@@ -77,7 +79,14 @@ pub struct Task {
     /// task is resumed by the scheduler, this address will be placed in $esp.
     /// Registers will be popped off the stack to resume the execution state
     /// of the task.
-    pub stack_pointer: usize,
+    ///
+    /// This doubles as the token for the right to run the task: a core takes
+    /// the value (leaving zero) before switching in, and `switch_inner` puts
+    /// a fresh one back on the way out. Zero means some core is still on this
+    /// task's stack, even if the task is already marked as blocked or has
+    /// been woken again. It is atomic because the switch code writes it
+    /// without holding the task's lock.
+    pub stack_pointer: AtomicUsize,
     /// Physical address of the task's page directory
     pub page_directory: PhysicalAddress,
     /// Stores all of the memory mappings for the Task
@@ -130,7 +139,7 @@ impl Task {
             state: RunState::Uninitialized,
             created_at: get_system_time().to_timestamp(),
             kernel_stack: Some(stack),
-            stack_pointer,
+            stack_pointer: AtomicUsize::new(stack_pointer),
             page_directory: PhysicalAddress::new(0),
             memory_mapping: MappedMemory::new(),
             message_queue: MessageQueue::new(),
@@ -178,13 +187,19 @@ impl Task {
     }
 
     pub fn reset_stack_pointer(&mut self) {
-        self.stack_pointer = self.get_stack_top();
+        *self.stack_pointer.get_mut() = self.get_stack_top();
+    }
+
+    /// Claim the right to resume this task. Returns None if another core
+    /// already has, or has not finished switching away from it.
+    pub fn take_stack_pointer(&self) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(self.stack_pointer.swap(0, Ordering::SeqCst))
     }
 
     /// Push a u8 value onto the kernel stack
     pub fn stack_push_u8(&mut self, value: u8) {
-        self.stack_pointer -= 1;
-        let esp = self.stack_pointer;
+        *self.stack_pointer.get_mut() -= 1;
+        let esp = *self.stack_pointer.get_mut();
         let stack = self.get_kernel_stack_mut();
         let stack_start = stack.as_ptr() as usize;
         let offset = esp - stack_start;
@@ -192,8 +207,8 @@ impl Task {
     }
 
     pub fn stack_push_u32(&mut self, value: u32) {
-        self.stack_pointer -= 4;
-        let esp = self.stack_pointer;
+        *self.stack_pointer.get_mut() -= 4;
+        let esp = *self.stack_pointer.get_mut();
         let stack = self.get_kernel_stack_mut();
         let stack_start = stack.as_ptr() as usize;
         let offset = esp - stack_start;

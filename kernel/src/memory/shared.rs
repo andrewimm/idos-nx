@@ -18,16 +18,14 @@
 //! the other task. The receiving task must be trusted to not mess with
 //! anything outside of that explicitly shared range.
 
+use alloc::vec::Vec;
 use spin::Mutex;
 
 use super::address::{PhysicalAddress, VirtualAddress};
-use super::physical::maybe_add_frame_reference;
 use super::virt::page_iter::PageIter;
 use crate::collections::RefCountMap;
-use crate::task::actions::memory::{map_memory_for_task, unmap_memory_for_task};
+use crate::task::actions::memory::{map_frames_for_task, unmap_memory_for_task};
 use crate::task::id::TaskID;
-use crate::task::map::get_task;
-use crate::task::memory::MemoryBacking;
 use crate::task::paging::get_current_physical_address;
 use crate::task::switching::get_current_id;
 
@@ -39,41 +37,24 @@ pub fn share_buffer(task: TaskID, vaddr: VirtualAddress, byte_size: usize) -> Vi
     if byte_size == 0 {
         return vaddr;
     }
-    let total_pages = {
-        let start = vaddr.prev_page_barrier();
-        let end = (vaddr + byte_size as u32).next_page_barrier();
-        let length = end - start;
-        length / 0x1000
-    };
+    let frames: Vec<PhysicalAddress> = PageIter::for_vaddr_range(vaddr, byte_size)
+        .map(|page_start| {
+            let frame_start =
+                get_current_physical_address(page_start).expect("Cannot share unmapped memory");
+            SHARED_MEMORY_REFCOUNT.lock().add_reference(frame_start);
+            frame_start
+        })
+        .collect();
 
-    let mapping_start = {
-        let task_lock = get_task(task).expect("Task does not exist");
-        let available_space = task_lock
-            .write()
-            .memory_mapping
-            .find_free_mapping_space(total_pages * 0x1000)
-            .expect("Could not find contiguous space in task");
-        available_space
-    };
-    let mut offset = 0;
-    for page_start in PageIter::for_vaddr_range(vaddr, byte_size) {
-        let frame_start =
-            get_current_physical_address(page_start).expect("Cannot share unmapped memory");
-        SHARED_MEMORY_REFCOUNT.lock().add_reference(frame_start);
-
-        let mapped_offset = mapping_start + offset;
-        map_memory_for_task(
-            task,
-            Some(mapped_offset),
-            0x1000,
-            MemoryBacking::Direct(frame_start),
-        )
-        .unwrap();
+    let mapping_start =
+        map_frames_for_task(task, &frames).expect("Could not find contiguous space in task");
+    for (index, frame_start) in frames.iter().enumerate() {
         super::LOGGER.log(format_args!(
             "SHARE: Map {:?} to {:?} for {:?}",
-            mapped_offset, frame_start, task
+            mapping_start + index as u32 * 0x1000,
+            frame_start,
+            task
         ));
-        offset += 0x1000;
     }
     let mapping_offset = vaddr.as_u32() & 0xfff;
     mapping_start + mapping_offset

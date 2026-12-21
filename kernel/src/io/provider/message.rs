@@ -1,6 +1,9 @@
 use super::{AsyncOpQueue, IOProvider, OpIdGenerator, UnmappedAsyncOp};
 use crate::{
-    io::{async_io::AsyncOpID, handle::Handle},
+    io::{
+        async_io::{AsyncOpID, ASYNC_OP_READ},
+        handle::Handle,
+    },
     memory::{
         address::{PhysicalAddress, VirtualAddress},
         virt::scratch::UnmappedPage,
@@ -11,7 +14,6 @@ use crate::{
     },
 };
 use alloc::collections::BTreeMap;
-use idos_api::io::error::IoResult;
 use idos_api::io::AsyncOp;
 use idos_api::ipc::Message;
 use spin::RwLock;
@@ -42,24 +44,27 @@ impl MessageIOProvider {
         first_message
     }
 
+    /// Pair queued messages with pending read ops until one of them runs out.
     pub fn check_messages(&self) {
-        if self.pending_ops.read().is_empty() {
-            // if there are no pending operations, avoid popping the recently
-            // sent message
-            return;
-        }
         loop {
-            let packet = match self.pop_message() {
-                Some(packet) => packet,
-                None => return,
+            // Senders on other CPUs run this concurrently with each other and
+            // with the receiver adding an op. A message must only be taken
+            // off the queue together with the op that will receive it;
+            // otherwise two senders can pop two messages for one op and the
+            // second message is lost.
+            let (op, packet) = {
+                let mut pending = self.pending_ops.write();
+                let Some(entry) = pending.first_entry() else {
+                    return;
+                };
+                let Some(packet) = self.pop_message() else {
+                    return;
+                };
+                (entry.remove(), packet)
             };
             let (sender, message) = packet.open();
-            if let Some(first) = self.pending_ops.write().pop_first() {
-                let (id, op) = first;
-                let message_paddr = op.args[0];
-                Self::copy_message(message_paddr, message);
-                op.complete(sender.into());
-            }
+            Self::copy_message(op.args[0], message);
+            op.complete(sender.into());
         }
     }
 
@@ -102,6 +107,11 @@ impl IOProvider for MessageIOProvider {
 
         self.pending_ops.write().insert(id, unmapped);
 
+        if op.op_code & 0xffff == ASYNC_OP_READ {
+            self.check_messages();
+            return id;
+        }
+
         match self.run_op(provider_index, id) {
             Some(result) => {
                 let unmapped = self.remove_op(id);
@@ -124,12 +134,5 @@ impl IOProvider for MessageIOProvider {
 
     fn remove_op(&self, id: AsyncOpID) -> Option<UnmappedAsyncOp> {
         self.pending_ops.write().remove(&id)
-    }
-
-    fn read(&self, _provider_index: u32, _id: AsyncOpID, op: UnmappedAsyncOp) -> Option<IoResult> {
-        let packet = self.pop_message()?;
-        let (sender, message) = packet.open();
-        Self::copy_message(op.args[0], message);
-        Some(Ok(sender.into()))
     }
 }

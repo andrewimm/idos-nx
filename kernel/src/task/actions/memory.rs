@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use idos_api::io::driver::DriverMappingToken;
 
 use super::super::id::TaskID;
@@ -34,16 +35,17 @@ pub fn map_memory_for_task(
         MemoryBacking::Direct(paddr) => Some(paddr),
         _ => None,
     };
-    let mapped_to = {
-        let task_lock = get_task(task_id).ok_or(MemMapError::NoTask)?;
-        let mut task = task_lock.write();
-        task.memory_mapping.map_memory(addr, size, backing)?
-    };
+    // The lock is held until the page table is written, so that a region and
+    // its page table entries change together. Otherwise an unmap running on
+    // another CPU can interleave with this and clear the new entry.
+    let task_lock = get_task(task_id).ok_or(MemMapError::NoTask)?;
+    let mut task = task_lock.write();
+    let mapped_to = task.memory_mapping.map_memory(addr, size, backing)?;
 
     if let Some(paddr) = direct_mapping {
         // Make sure the page reference is tracked. We can't rely on page
         // faults to do this.
-        let pagedir = ExternalPageDirectory::for_task(task_id);
+        let pagedir = ExternalPageDirectory::at(task.page_directory);
         // We haven't implemented flags for the userspace api yet, so just
         // give it all the permissions
         let flags =
@@ -59,6 +61,31 @@ pub fn map_memory_for_task(
     }
 
     Ok(mapped_to)
+}
+
+/// Map a set of physical frames into one contiguous range of a task's address
+/// space. Finding the range and claiming it happen under a single lock, so
+/// concurrent callers can't be handed the same addresses.
+pub fn map_frames_for_task(
+    task_id: TaskID,
+    frames: &[PhysicalAddress],
+) -> Result<VirtualAddress, MemMapError> {
+    let task_lock = get_task(task_id).ok_or(MemMapError::NoTask)?;
+    let mut task = task_lock.write();
+    let start = task
+        .memory_mapping
+        .find_free_mapping_space(frames.len() as u32 * 0x1000)
+        .ok_or(MemMapError::NotEnoughMemory)?;
+    let pagedir = ExternalPageDirectory::at(task.page_directory);
+    let flags = PermissionFlags::new(PermissionFlags::USER_ACCESS | PermissionFlags::WRITE_ACCESS);
+    for (index, frame) in frames.iter().enumerate() {
+        let vaddr = start + index as u32 * 0x1000;
+        task.memory_mapping
+            .map_memory(Some(vaddr), 0x1000, MemoryBacking::Direct(*frame))?;
+        pagedir.map(vaddr, *frame, flags);
+        maybe_add_frame_reference(*frame);
+    }
+    Ok(start)
 }
 
 pub fn remap_memory_for_task(
@@ -84,69 +111,49 @@ pub fn unmap_memory_for_task(
     addr: VirtualAddress,
     size: u32,
 ) -> Result<(), MemMapError> {
-    let unmapped_regions = {
+    // Regions and their page table entries are removed under one lock; see
+    // map_memory_for_task. Nothing is logged while it is held: an interrupt
+    // handler waiting on this task's lock would deadlock against a CPU
+    // holding it while waiting on the serial port.
+    let (unmapped_regions, frames) = {
         let task_lock = get_task(task_id).ok_or(MemMapError::NoTask)?;
         let mut task = task_lock.write();
-        task.memory_mapping.unmap_memory(addr, size)?
-    };
-    if task_id == get_current_id() {
-        for region in unmapped_regions {
+        let regions = task.memory_mapping.unmap_memory(addr, size)?;
+        let external_pagedir = (task_id != get_current_id())
+            .then(|| ExternalPageDirectory::at(task.page_directory));
+        let mut frames = Vec::new();
+        for (index, region) in regions.iter().enumerate() {
             let mut offset = 0;
             while offset < region.size {
                 let mapping = region.address + offset;
-                if let Some(frame) = current_pagedir_unmap(mapping) {
-                    let released =
-                        release_tracked_frame(frame).map_err(|_| MemMapError::KernelError)?;
-                    if released {
-                        if let UnmappedRegionKind::FileBacked {
-                            driver_id,
-                            mapping_token,
-                            offset_in_file,
-                            shared,
-                        } = region.kind
-                        {
-                            if shared {
-                                // If the frame was shared, we need to tell the driver that it's no longer mapped
-                                // TODO: send request to driver
-
-                                // If we dropped the frame used for a file-backed
-                                // mapping, we also need to clear the re-use cache
-                                untrack_file_backed_page(driver_id, mapping_token, offset_in_file);
-                            }
-                        }
-                    }
+                let frame = match &external_pagedir {
+                    Some(pagedir) => pagedir.unmap(mapping),
+                    None => current_pagedir_unmap(mapping),
+                };
+                if let Some(frame) = frame {
+                    frames.push((index, mapping, frame));
                 }
                 offset += 0x1000;
             }
         }
-    } else {
-        let pagedir = ExternalPageDirectory::for_task(task_id);
-        for region in unmapped_regions {
-            let mut offset = 0;
-            while offset < region.size {
-                let mapping = region.address + offset;
-                if let Some(frame) = pagedir.unmap(mapping) {
-                    let released =
-                        release_tracked_frame(frame).map_err(|_| MemMapError::KernelError)?;
-                    if released {
-                        if let UnmappedRegionKind::FileBacked {
-                            driver_id,
-                            mapping_token,
-                            offset_in_file,
-                            shared,
-                        } = region.kind
-                        {
-                            if shared {
-                                // If the frame was shared, we need to tell the driver that it's no longer mapped
-                                // TODO: send request to driver
-                                // If we dropped the frame used for a file-backed mapping, we also need to clear the re-use cache
-                                untrack_file_backed_page(driver_id, mapping_token, offset_in_file);
-                            }
-                        }
-                    }
-                }
-                offset += 4096;
-            }
+        (regions, frames)
+    };
+
+    for (index, mapping, frame) in frames {
+        crate::task::LOGGER.log(format_args!("Unmapping {:?} for {:?}", mapping, task_id));
+        let released = release_tracked_frame(frame).map_err(|_| MemMapError::KernelError)?;
+        if !released {
+            continue;
+        }
+        if let UnmappedRegionKind::FileBacked {
+            driver_id,
+            mapping_token,
+            offset_in_file,
+            shared: true,
+        } = unmapped_regions[index].kind
+        {
+            // TODO: tell the driver that the shared frame is no longer mapped
+            untrack_file_backed_page(driver_id, mapping_token, offset_in_file);
         }
     }
 

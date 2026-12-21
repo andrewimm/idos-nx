@@ -3,6 +3,7 @@ use crate::memory::address::{PhysicalAddress, VirtualAddress};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::{asm, global_asm};
+use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU32, Ordering};
 use spin::RwLock;
 
@@ -190,7 +191,7 @@ fn free_task_page_tables(id: TaskID) {
 /// stack. When the kernel decides to switch back into that Task, its stack
 /// pointer is resurrected and all the registers are popped, making it seem as
 /// though the call to the inner switch method never happened.
-pub fn switch_to(id: TaskID) {
+pub fn switch_to(id: TaskID, next_sp: NonZeroUsize) {
     // Uncomment this to debug switching:
     //crate::kprintln!("    SWITCH TO {:?}", id);
 
@@ -207,15 +208,15 @@ pub fn switch_to(id: TaskID) {
         let current_lock = get_current_task();
         let current = current_lock.read();
         (
-            &(current.stack_pointer) as *const usize as u32,
+            current.stack_pointer.as_ptr() as u32,
             current.fpu_state.data.as_ptr() as u32,
         )
     };
     let next_task_lock = get_task(id).expect("Switching to task that does not exist");
-    let (next_sp, pagedir_addr, stack_top, next_fpu_ptr) = {
+    let next_sp = next_sp.get() as u32;
+    let (pagedir_addr, stack_top, next_fpu_ptr) = {
         let next = next_task_lock.read();
         (
-            next.stack_pointer as u32,
             next.page_directory.as_u32(),
             next.get_stack_top(),
             next.fpu_state.data.as_ptr() as u32,
