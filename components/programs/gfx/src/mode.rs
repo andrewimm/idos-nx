@@ -101,7 +101,10 @@ pub fn find_best_mode(
 }
 
 pub static mut SUPPORTED_MODES: Vec<SupportedVideoMode> = Vec::new();
+/// The mode currently being displayed
 pub static mut CURRENT_MODE: SupportedVideoMode = SupportedVideoMode::new();
+/// The mode whose framebuffer backs the surface handed out by CreateSurface
+pub static mut SURFACE_MODE: Option<SupportedVideoMode> = None;
 
 pub fn find_best_supported_mode(
     req_width: u16,

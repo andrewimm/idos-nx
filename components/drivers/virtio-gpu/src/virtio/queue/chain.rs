@@ -1,18 +1,15 @@
-use super::desc::DescIndex;
 
 pub enum ChainElement {
     Read { paddr: u32, len: u32 },
     Write { paddr: u32, len: u32 },
 }
 
-pub struct ChainToken {
-    pub id: u32,
-    pub head_desc: DescIndex,
-}
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct ChainToken(pub u32);
 
 impl ChainToken {}
 
-pub struct Completion {
+pub struct VirtqResult {
     pub token: ChainToken,
     pub written_len: u32,
 }

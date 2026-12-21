@@ -1,3 +1,31 @@
+use idos_api::graphics::types::{OutputId, OutputInfo};
+
+// Convenience Structs:
+
+#[derive(Copy, Clone, PartialEq, Eq, Default)]
+#[repr(transparent)]
+pub struct ResourceId(pub u32);
+
+impl core::ops::Deref for ResourceId {
+    type Target = u32;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Default)]
+#[repr(transparent)]
+pub struct ScanoutId(pub u32);
+
+impl core::ops::Deref for ScanoutId {
+    type Target = u32;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 // Consts:
 
 // 2d commands
@@ -126,10 +154,21 @@ pub struct DisplayOne {
     pub flags: u32,
 }
 
+impl DisplayOne {
+    pub fn to_output_info(&self, id: OutputId) -> OutputInfo {
+        OutputInfo {
+            id,
+            flags: self.flags,
+            preferred_width: self.rect.width as u16,
+            preferred_height: self.rect.height as u16,
+        }
+    }
+}
+
 #[repr(C)]
 pub struct GetEdid {
     pub ctrl_hdr: CtrlHdr,
-    pub scanout: u32,
+    pub scanout: ScanoutId,
     pub padding: u32,
 }
 
@@ -145,7 +184,7 @@ pub struct RespEdid {
 pub struct ResourceCreate2d {
     pub ctrl_hdr: CtrlHdr,
     /// guest-defined resource id
-    pub resource_id: u32,
+    pub resource_id: ResourceId,
     pub format: u32,
     pub width: u32,
     pub height: u32,
@@ -154,7 +193,7 @@ pub struct ResourceCreate2d {
 #[repr(C)]
 pub struct ResourceUnref {
     pub ctrl_hdr: CtrlHdr,
-    pub resource_id: u32,
+    pub resource_id: ResourceId,
     pub padding: u32,
 }
 
@@ -162,15 +201,15 @@ pub struct ResourceUnref {
 pub struct SetScanout {
     pub ctrl_hdr: CtrlHdr,
     pub rect: Rect,
-    pub scanout_id: u32,
-    pub resource_id: u32,
+    pub scanout_id: ScanoutId,
+    pub resource_id: ResourceId,
 }
 
 #[repr(C)]
 pub struct ResourceFlush {
-    pub ctrL_hdr: CtrlHdr,
+    pub ctrl_hdr: CtrlHdr,
     pub rect: Rect,
-    pub resource_id: u32,
+    pub resource_id: ResourceId,
     pub padding: u32,
 }
 
@@ -180,7 +219,7 @@ pub struct TransferToHost2d {
     pub ctrl_hdr: CtrlHdr,
     pub rect: Rect,
     pub offset: u64,
-    pub resource_id: u32,
+    pub resource_id: ResourceId,
     pub padding: u32,
 }
 
@@ -188,7 +227,7 @@ pub struct TransferToHost2d {
 #[repr(C)]
 pub struct ResourceAttachBacking {
     pub ctrl_hdr: CtrlHdr,
-    pub resource_id: u32,
+    pub resource_id: ResourceId,
     pub num_entries: u32,
 }
 
@@ -202,7 +241,7 @@ pub struct MemEntry {
 #[repr(C)]
 pub struct ResourceDetachBacking {
     pub ctrl_hdr: CtrlHdr,
-    pub resource_id: u32,
+    pub resource_id: ResourceId,
     pub padding: u32,
 }
 
@@ -246,7 +285,7 @@ pub struct CtxCreate {
 
 #[repr(C)]
 pub struct CursorPos {
-    pub scanout_id: u32,
+    pub scanout_id: ScanoutId,
     pub x: u32,
     pub y: u32,
     pub padding: u32,
@@ -256,7 +295,7 @@ pub struct CursorPos {
 pub struct UpdateCursor {
     pub ctrl_hdr: CtrlHdr,
     pub pos: CursorPos,
-    pub resource_id: u32,
+    pub resource_id: ResourceId,
     pub hot_x: u32,
     pub hot_y: u32,
     pub padding: u32,

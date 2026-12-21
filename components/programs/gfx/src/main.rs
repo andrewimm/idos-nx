@@ -9,7 +9,7 @@ use idos_api::{
     compat::VMRegisters,
     graphics::{
         methods::GraphicsMethod,
-        types::{ModeInfo, Surface},
+        types::Surface,
     },
     io::{
         read_message_op,
@@ -209,66 +209,38 @@ pub extern "C" fn main() {
                         unmap_signal(signal_ptr);
                     }
                 }
-                n if n == GraphicsMethod::SetScanout as u32 => {
+                n if n == GraphicsMethod::GetCapabilities as u32 => {
+                    // args are: [signal_paddr, capabilities_paddr, ..]
                     if let Some(signal_ptr) = map_signal(incoming_message.args[0]) {
-                        logger.log_fmt(format_args!(
-                            "Request format {} {} {}",
+                        methods::get_capabilities(incoming_message.args[1]);
+                        respond(signal_ptr, 1);
+                    }
+                }
+                n if n == GraphicsMethod::GetModes as u32 => {
+                    // args are: [signal_paddr, output_id, modes_paddr, max_modes, ..]
+                    if let Some(signal_ptr) = map_signal(incoming_message.args[0]) {
+                        let written = methods::get_modes(
+                            incoming_message.args[1],
                             incoming_message.args[2],
                             incoming_message.args[3],
-                            incoming_message.args[4]
-                        ));
-                        let return_value = match methods::set_scanout(
-                            incoming_message.args[1], // output id
-                            incoming_message.args[2], // requested width
-                            incoming_message.args[3], // requested height
-                            incoming_message.args[4], // requested format
-                        ) {
-                            Ok(supported_mode) => {
-                                set_vbe_mode(supported_mode.mode_number, &mut vm_regs, stack_top);
-                                let format = supported_mode.classify_format();
-
-                                logger.log_fmt(format_args!("Chose format {}", format as u32));
-                                // args[5] is the physical address of a ModeInfo struct
-                                let mode_info_paddr = incoming_message.args[5];
-                                let mapped_page =
-                                    map_memory(None, 0x1000, Some(mode_info_paddr & 0xffff_f000))
-                                        .unwrap();
-                                let mapped_addr = mapped_page + (mode_info_paddr & 0xfff);
-                                let mapped_ptr = mapped_addr as *mut ModeInfo;
-                                unsafe {
-                                    core::ptr::write_volatile(
-                                        mapped_ptr,
-                                        ModeInfo {
-                                            width: supported_mode.width,
-                                            height: supported_mode.height,
-                                            format,
-                                        },
-                                    )
-                                }
-                                unmap_memory(mapped_page, 0x1000).unwrap();
-                                supported_mode.mode_number as u32
-                            }
-                            Err(_) => 0xffff_ffff,
-                        };
-
-                        unsafe {
-                            *signal_ptr = return_value;
-                        }
-                        futex_wake(signal_ptr as u32, 1);
-                        unmap_signal(signal_ptr);
+                        );
+                        respond(signal_ptr, written as u32);
                     }
                 }
                 n if n == GraphicsMethod::CreateSurface as u32 => {
+                    // args are: [signal_paddr, width, height, format, surface_paddr]
                     if let Some(signal_ptr) = map_signal(incoming_message.args[0]) {
                         let return_value = match methods::create_surface(
-                            incoming_message.args[1], // output id
-                            incoming_message.args[2], // width
-                            incoming_message.args[3], // height
-                            incoming_message.args[4], // format
+                            incoming_message.args[1],
+                            incoming_message.args[2],
+                            incoming_message.args[3],
                         ) {
                             Ok(surface) => {
-                                // args[5] is the physical address of a Surface struct
-                                let surface_paddr = incoming_message.args[5];
+                                logger.log_fmt(format_args!(
+                                    "Surface {}x{}, format {}",
+                                    surface.width, surface.height, surface.format as u32
+                                ));
+                                let surface_paddr = incoming_message.args[4];
                                 let mapped_page =
                                     map_memory(None, 0x1000, Some(surface_paddr & 0xffff_f000))
                                         .unwrap();
@@ -280,12 +252,41 @@ pub extern "C" fn main() {
                             }
                             Err(_) => 0xffff_ffff,
                         };
-
-                        unsafe {
-                            *signal_ptr = return_value;
-                        }
-                        futex_wake(signal_ptr as u32, 1);
-                        unmap_signal(signal_ptr);
+                        respond(signal_ptr, return_value);
+                    }
+                }
+                n if n == GraphicsMethod::SetScanout as u32 => {
+                    // args are: [signal_paddr, output_id, surface_id, width, height]
+                    if let Some(signal_ptr) = map_signal(incoming_message.args[0]) {
+                        let return_value = match methods::set_scanout(
+                            incoming_message.args[1],
+                            incoming_message.args[2],
+                        ) {
+                            Ok(Some(mode)) => {
+                                // the surface lives in a different video mode
+                                // than the one currently displayed
+                                set_vbe_mode(mode.mode_number, &mut vm_regs, stack_top);
+                                1
+                            }
+                            Ok(None) => 1,
+                            Err(_) => 0xffff_ffff,
+                        };
+                        respond(signal_ptr, return_value);
+                    }
+                }
+                n if n == GraphicsMethod::Present as u32 => {
+                    // The surface is the linear framebuffer itself, so
+                    // anything drawn to it is already on screen.
+                    if let Some(signal_ptr) = map_signal(incoming_message.args[0]) {
+                        respond(signal_ptr, 1);
+                    }
+                }
+                n if n >= GraphicsMethod::GetCapabilities as u32 => {
+                    // Unsupported method from the modern API. These all carry
+                    // a signal in the first arg, and the caller is blocked on
+                    // it, so make sure it hears about the failure.
+                    if let Some(signal_ptr) = map_signal(incoming_message.args[0]) {
+                        respond(signal_ptr, 0xffff_ffff);
                     }
                 }
                 _ => (),
@@ -306,6 +307,15 @@ fn map_signal(signal_paddr: u32) -> Option<*mut u32> {
     } else {
         None
     }
+}
+
+/// Write the result of a request to the caller's signal, and wake it
+fn respond(signal_ptr: *mut u32, value: u32) {
+    unsafe {
+        core::ptr::write_volatile(signal_ptr, value);
+    }
+    futex_wake(signal_ptr as u32, 1);
+    unmap_signal(signal_ptr);
 }
 
 fn unmap_signal(signal_ptr: *mut u32) {

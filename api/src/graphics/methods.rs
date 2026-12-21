@@ -6,16 +6,21 @@
 //!       and 3d. Fetch supported formats.
 //!  2. GetOutputs -> Enumerate outputs, pick a connected output id
 //!  3. GetModes(output_id) -> Supported modes for that output
-//!  4. SetScanout(output_id, mode) -> Set the mode, read back the effective
-//!       mode from the reply. This may be different from the requested mode if
-//!       the driver does not support it.
-//!  5. CreateSurface(output_id, width, height, format) -> Create a back buffer
-//!       surface. Must use the dimensions from the effective mode, and a
-//!       supported pixel format. Returns a Surface.
+//!  4. CreateSurface(width, height, format) -> Create a back buffer surface,
+//!       using the dimensions and pixel format of one of the supported modes.
+//!       Returns a Surface. The granted dimensions may differ from the
+//!       request, and the stride in the Surface must be honored.
+//!  5. SetScanout(output_id, surface_id, width, height) -> Display the
+//!       surface on the output, changing the display mode if necessary.
 //!  6. Map the surface's physical address to the process's virtual address
 //!       space, and write pixels to it.
-//!  7. Present(surface_id) -> Present the surface to the output. The driver
-//!       will return immediately, but fences can be used to detect completion.
+//!  7. Present -> Make the current contents of every surface attached to an
+//!       output visible. The caller's signal is woken once the driver has
+//!       finished.
+//!
+//! Every method takes the physical address of a u32 signal as its first
+//! argument. The driver writes a non-zero result to it and wakes it as a
+//! futex when the request has been handled; 0xffff_ffff indicates failure.
 
 use super::types::{Capabilities, ModeInfo, OutputInfo, PixelFormat, Surface, SurfaceId};
 

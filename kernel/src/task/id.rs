@@ -1,4 +1,3 @@
-use core::cmp;
 use core::sync::atomic::{self, AtomicU32, Ordering};
 
 #[derive(Copy, Clone)]
@@ -11,14 +10,14 @@ impl TaskID {
     }
 }
 
-impl cmp::Ord for TaskID {
-    fn cmp(&self, other: &Self) -> cmp::Ordering {
+impl core::cmp::Ord for TaskID {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.0.cmp(&other.0)
     }
 }
 
 impl PartialOrd for TaskID {
-    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
@@ -75,6 +74,19 @@ impl AtomicTaskID {
 
     pub fn load(&self, order: Ordering) -> TaskID {
         TaskID::new(self.0.load(order))
+    }
+
+    pub fn compare_exchange(
+        &self,
+        current: TaskID,
+        new: TaskID,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<TaskID, TaskID> {
+        self.0
+            .compare_exchange(current.into(), new.into(), success, failure)
+            .map(TaskID::new)
+            .map_err(TaskID::new)
     }
 }
 

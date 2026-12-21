@@ -60,10 +60,12 @@ qemu_flags := -m 64M -drive format=raw,file=$(diskimage) -serial stdio \
 	-display sdl \
 	-smp cpus=2,cores=2
 
+qemu_env := SDL_VIDEO_DRIVER=x11 SDL_RENDER_SCALE_QUALITY=linear
+
 installdisk := build/install.img
 installhd := build/install_hd.img
 
-.PHONY: all clean run runlogs libc install
+.PHONY: all clean run rungpu runlogs libc install
 
 all: bootdisk
 
@@ -71,12 +73,17 @@ clean:
 	@rm -r build
 
 run: bootdisk
-	@SDL_VIDEO_DRIVER=x11 qemu-system-i386 $(qemu_flags); \
+	@$(qemu_env) qemu-system-i386 $(qemu_flags); \
+	EXIT_CODE=$$?; \
+	exit $$(($$EXIT_CODE >> 1))
+
+rungpu: bootdisk
+	@$(qemu_env) qemu-system-i386 $(qemu_flags) -vga virtio; \
 	EXIT_CODE=$$?; \
 	exit $$(($$EXIT_CODE >> 1))
 
 runlogs: bootdisk logview
-	@SDL_VIDEO_DRIVER=x11 qemu-system-i386 $(qemu_flags) 2>&1 | target/release/logview; \
+	@$(qemu_env) qemu-system-i386 $(qemu_flags) 2>&1 | target/release/logview; \
 	EXIT_CODE=$$?; \
 	exit $$(($$EXIT_CODE >> 1))
 
@@ -255,7 +262,7 @@ $(installhd):
 	@dd if=/dev/zero of=$(installhd) bs=512 count=16384 2>/dev/null
 
 install: $(installdisk) $(installhd)
-	@SDL_VIDEO_DRIVER=x11 qemu-system-i386 -m 64M \
+	@$(qemu_env) qemu-system-i386 -m 64M \
 		-drive format=raw,file=$(installhd) \
 		-fda $(installdisk) -boot a \
 		-serial stdio \

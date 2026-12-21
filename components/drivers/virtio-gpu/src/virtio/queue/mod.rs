@@ -3,7 +3,7 @@ use core::ptr::NonNull;
 pub mod chain;
 pub mod desc;
 
-use self::chain::{ChainElement, ChainToken, Completion};
+use self::chain::{ChainElement, ChainToken, VirtqResult};
 use self::desc::{DescIndex, FreeList, VirtqAvail, VirtqDesc, VirtqUsed};
 
 pub struct Virtq<const N: usize> {
@@ -118,10 +118,7 @@ impl<const N: usize> Virtq<N> {
         let token_id = self.next_token;
         self.next_token = self.next_token.wrapping_add(1);
 
-        let token = ChainToken {
-            id: token_id,
-            head_desc: head_index,
-        };
+        let token = ChainToken(token_id);
         self.pending_tokens[*head_index as usize] = Some(token_id);
 
         Ok(token)
@@ -129,7 +126,7 @@ impl<const N: usize> Virtq<N> {
 
     /// Check the used queue for new entries
     /// If the device / host updated any descriptors, it would bump the idx field
-    pub fn check_used(&mut self) -> Option<Completion> {
+    pub fn check_used(&mut self) -> Option<VirtqResult> {
         unsafe {
             let idx = self.used.as_ref().idx;
             if self.last_used_idx == idx {
@@ -146,11 +143,8 @@ impl<const N: usize> Virtq<N> {
 
             let pending_token = self.pending_tokens[head_idx as usize].take()?;
 
-            Some(Completion {
-                token: ChainToken {
-                    id: pending_token,
-                    head_desc,
-                },
+            Some(VirtqResult {
+                token: ChainToken(pending_token),
                 written_len,
             })
         }

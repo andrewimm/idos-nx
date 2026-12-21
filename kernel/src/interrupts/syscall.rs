@@ -179,6 +179,7 @@ fn log_syscall(registers: &FullSavedRegisters) {
         0x61 => "enable pci bus master",
         0x62 => "map dma memory",
         0x71 => "submit graphics command",
+        0x7f => "register graphics driver",
         0xffff => "internal debug",
         _ => "unknown",
     };
@@ -657,6 +658,15 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
         0x71 => {
             // submit graphics command
             panic!("placeholder");
+        }
+        0x7f => {
+            // register graphics driver
+            let current_id = crate::task::switching::get_current_id();
+            if crate::graphics::maybe_register_graphics_driver(current_id) {
+                registers.eax = 0;
+            } else {
+                registers.eax = 0xffff_ffff;
+            }
         }
 
         0xffff => {

@@ -40,6 +40,12 @@ pub fn write_pixel(buffer: &mut [u8], offset: usize, color: u32, bytes_per_pixel
             buffer[offset + 1] = (color >> 8) as u8; // G
             buffer[offset + 2] = (color >> 16) as u8; // R
         }
+        4 => {
+            buffer[offset] = color as u8; // B
+            buffer[offset + 1] = (color >> 8) as u8; // G
+            buffer[offset + 2] = (color >> 16) as u8; // R
+            buffer[offset + 3] = 0; // X
+        }
         _ => {}
     }
 }

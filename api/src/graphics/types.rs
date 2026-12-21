@@ -54,6 +54,7 @@ pub struct OutputInfo {
 
 /// Information about a display mode supported by a GPU driver,
 /// returned by the GetModes method
+#[derive(Copy, Clone)]
 #[repr(C)]
 pub struct ModeInfo {
     pub width: u16,

@@ -197,6 +197,16 @@ impl ConsoleManager {
                         let color = palette[raw_buffer[src_offset + px] as usize];
                         crate::console::graphics::write_pixel(buffer, dest_offset + px * bpp, color, bpp);
                     }
+                } else if src_bpp >= 3 && bpp >= 3 {
+                    // true-color source with a different pixel size than the
+                    // screen (24-bit into 32-bit, or the reverse)
+                    for px in 0..copy_width {
+                        let src = src_offset + px * src_bpp;
+                        let color = raw_buffer[src] as u32
+                            | (raw_buffer[src + 1] as u32) << 8
+                            | (raw_buffer[src + 2] as u32) << 16;
+                        crate::console::graphics::write_pixel(buffer, dest_offset + px * bpp, color, bpp);
+                    }
                 }
             }
         } else {

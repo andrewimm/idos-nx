@@ -5,7 +5,7 @@ use idos_api::io::AsyncOp;
 
 use crate::conman::{register_console_manager, InputBuffer};
 use crate::console::graphics::font::Font;
-use crate::graphics::{create_surface, get_outputs, set_scanout};
+use crate::graphics::{create_surface, get_modes, get_outputs, present, set_scanout};
 use crate::io::async_io::ASYNC_OP_READ;
 use crate::io::handle::Handle;
 use crate::log::TaggedLogger;
@@ -26,6 +26,7 @@ use idos_api::ipc::Message;
 
 use self::graphics::framebuffer::Framebuffer;
 use self::input::{AltAction, KeyAction};
+use self::manager::compositor::{ColorDepth, Compositor};
 use self::manager::topbar::TOP_BAR_HEIGHT;
 use self::manager::ConsoleManager;
 
@@ -67,24 +68,82 @@ pub fn manager_task() -> ! {
     // Graphics driver navigation
     let gfx_output: OutputInfo = *get_outputs(Some(1)).unwrap().get(0).unwrap();
     LOGGER.log(format_args!("Got Output {}", gfx_output.id.0));
-    let (gfx_mode_number, gfx_mode_info) =
-        set_scanout(gfx_output.id, 800, 600, PixelFormat::Rgb888).unwrap();
-    LOGGER.log(format_args!(
-        "Mode set: #{:X} {}x{}, format: {}",
-        gfx_mode_number, gfx_mode_info.width, gfx_mode_info.height, gfx_mode_info.format as u32,
-    ));
-    let gfx_surface: Surface = create_surface(
+    let modes = get_modes(gfx_output.id, None).unwrap();
+    let mode: ModeInfo = choose_mode(&gfx_output, &modes).expect("No usable graphics mode");
+    let gfx_surface: Surface = create_surface(mode.width, mode.height, mode.format).unwrap();
+    set_scanout(
         gfx_output.id,
-        gfx_mode_info.width,
-        gfx_mode_info.height,
-        gfx_mode_info.format,
+        gfx_surface.id,
+        gfx_surface.width as u16,
+        gfx_surface.height as u16,
     )
     .unwrap();
+    LOGGER.log(format_args!(
+        "Mode set: {}x{}, format: {}",
+        gfx_surface.width, gfx_surface.height, gfx_surface.format as u32
+    ));
     LOGGER.log(format_args!(
         "Allocated surface: {} @ 0x{:08X}",
         gfx_surface.id.0, gfx_surface.paddr
     ));
 
+    // The compositor is specialized on the pixel size of the surface
+    match gfx_surface.format.bpp() {
+        32 => run_manager::<{ ColorDepth::Color8888 }>(
+            gfx_surface,
+            wake_set,
+            response_writer,
+            keyboard_buffer,
+            mouse_buffer,
+        ),
+        _ => run_manager::<{ ColorDepth::Color888 }>(
+            gfx_surface,
+            wake_set,
+            response_writer,
+            keyboard_buffer,
+            mouse_buffer,
+        ),
+    }
+}
+
+/// Resolution used when the output can't tell us what it prefers
+const DEFAULT_WIDTH: u16 = 800;
+const DEFAULT_HEIGHT: u16 = 600;
+
+/// Pick the mode to run the desktop in. Only true-color modes can be drawn by
+/// the compositor. Among those, pick the closest to the output's preferred
+/// size, and break ties with the smaller pixel size since it is cheaper to
+/// composite.
+fn choose_mode(output: &OutputInfo, modes: &[ModeInfo]) -> Option<ModeInfo> {
+    let (target_width, target_height) =
+        if output.preferred_width != 0 && output.preferred_height != 0 {
+            (output.preferred_width, output.preferred_height)
+        } else {
+            (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        };
+    modes
+        .iter()
+        .filter(|mode| {
+            mode.format != PixelFormat::Custom && matches!(mode.format.bpp(), 24 | 32)
+        })
+        .min_by_key(|mode| {
+            let width_diff = mode.width.abs_diff(target_width) as u32;
+            let height_diff = mode.height.abs_diff(target_height) as u32;
+            (
+                width_diff * width_diff + height_diff * height_diff,
+                mode.format.bpp(),
+            )
+        })
+        .copied()
+}
+
+fn run_manager<const DEPTH: ColorDepth>(
+    gfx_surface: Surface,
+    wake_set: Handle,
+    response_writer: Handle,
+    keyboard_buffer: &ConsoleInputBuffer,
+    mouse_buffer: &ConsoleInputBuffer,
+) -> ! {
     let framebuffer_bytes = gfx_surface.stride * gfx_surface.height;
     let framebuffer_pages = (framebuffer_bytes + 0xfff) / 0x1000;
 
@@ -102,7 +161,7 @@ pub fn manager_task() -> ! {
         buffer: graphics_buffer_base,
     };
 
-    let bytes_per_pixel = ((gfx_surface.format.bpp() + 7) / 8).max(1) as usize;
+    let bytes_per_pixel = DEPTH.to_usize();
     LOGGER.log(format_args!("Bytes per pixel: {}", bytes_per_pixel));
 
     {
@@ -151,8 +210,7 @@ pub fn manager_task() -> ! {
     );
     let _ = send_io_op(messages_handle, &message_read, Some(wake_set));
 
-    let mut compositor =
-        manager::compositor::Compositor::<{ manager::compositor::ColorDepth::Color888 }>::new(fb);
+    let mut compositor = Compositor::<DEPTH>::new(fb);
 
     compositor.add_window(con1);
     compositor.add_window(con2);
@@ -411,6 +469,7 @@ pub fn manager_task() -> ! {
             let mouse_moved = mouse_x != prev_mouse_x || mouse_y != prev_mouse_y;
             if mouse_moved {
                 compositor.render_drag(mouse_x as u16, mouse_y as u16);
+                let _ = present();
                 prev_mouse_x = mouse_x;
                 prev_mouse_y = mouse_y;
             }
@@ -430,6 +489,7 @@ pub fn manager_task() -> ! {
 
             if any_dirty {
                 compositor.render(mouse_x as u16, mouse_y as u16, &mut conman, &console_font);
+                let _ = present();
 
                 // Clear dirty flags after rendering
                 for console in conman.consoles.iter_mut() {

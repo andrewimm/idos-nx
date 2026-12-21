@@ -21,6 +21,7 @@ pub enum ColorDepth {
     Color555,
     Color565,
     Color888,
+    Color8888,
 }
 
 impl ColorDepth {
@@ -30,6 +31,7 @@ impl ColorDepth {
             ColorDepth::Color555 => 2,
             ColorDepth::Color565 => 2,
             ColorDepth::Color888 => 3,
+            ColorDepth::Color8888 => 4,
         }
     }
 }
