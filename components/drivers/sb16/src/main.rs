@@ -41,6 +41,10 @@ const DMA_HALF_SAMPLES: usize = DMA_HALF_BYTES / 2;
 /// Maximum number of simultaneous audio streams
 const MAX_STREAMS: usize = 8;
 
+/// Interrupts to keep playing after the last stream is gone. The last mixed
+/// half is still queued behind the one playing when its stream empties.
+const DRAIN_HALVES: u32 = 2;
+
 /// ISA DMA channel for 16-bit SB16 audio
 const DMA_CHANNEL_16BIT: u8 = 5;
 
@@ -50,6 +54,7 @@ struct SB16Driver {
     dma_paddr: u32,
     current_half: bool, // false = first half just played, true = second half
     playing: bool,
+    idle_halves: u32,
 
     streams: [Option<AudioStream>; MAX_STREAMS],
     next_instance: AtomicU32,
@@ -71,6 +76,7 @@ impl SB16Driver {
             dma_paddr,
             current_half: false,
             playing: false,
+            idle_halves: 0,
 
             streams: Default::default(),
             next_instance: AtomicU32::new(1),
@@ -121,6 +127,7 @@ impl SB16Driver {
         // Start auto-init 16-bit playback
         self.dsp.start_playback_16bit(DMA_HALF_SAMPLES as u16);
         self.playing = true;
+        self.idle_halves = 0;
     }
 
     fn setup_dma_16bit(&self) {
@@ -178,6 +185,20 @@ impl SB16Driver {
 
         mix_into(&mut self.streams, half);
         self.current_half = !self.current_half;
+
+        for slot in self.streams.iter_mut() {
+            if matches!(slot, Some(stream) if stream.closing && stream.is_empty()) {
+                *slot = None;
+            }
+        }
+        if self.has_active_streams() {
+            self.idle_halves = 0;
+        } else {
+            self.idle_halves += 1;
+            if self.idle_halves >= DRAIN_HALVES {
+                self.stop_playback();
+            }
+        }
 
         // Try to complete any pending writes that were blocked
         for slot in self.streams.iter_mut() {
@@ -264,8 +285,7 @@ impl SB16Driver {
     ) -> Option<IoResult> {
         let slot_index = (instance >> 16) as usize;
 
-        // Validate the stream exists
-        if !matches!(self.streams.get(slot_index), Some(Some(_))) {
+        if !matches!(self.streams.get(slot_index), Some(Some(stream)) if !stream.closing) {
             return Some(Err(IoError::FileHandleInvalid));
         }
 
@@ -303,9 +323,12 @@ impl SB16Driver {
         let slot_index = (instance >> 16) as usize;
         match self.streams.get_mut(slot_index) {
             Some(slot @ Some(_)) => {
-                *slot = None;
-                if !self.has_active_streams() {
-                    self.stop_playback();
+                let stream = slot.as_mut().unwrap();
+                if stream.is_empty() {
+                    *slot = None;
+                } else {
+                    stream.closing = true;
+                    stream.pending_write = None;
                 }
                 Ok(1)
             }

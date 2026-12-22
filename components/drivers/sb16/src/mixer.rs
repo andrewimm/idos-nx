@@ -18,6 +18,8 @@ pub struct AudioStream {
     read_pos: usize,
     /// Pending write that blocked because the ring buffer was full
     pub pending_write: Option<PendingWrite>,
+    /// Closed by its owner, kept until the samples it still holds have played
+    pub closing: bool,
 }
 
 pub struct PendingWrite {
@@ -45,6 +47,7 @@ impl AudioStream {
             write_pos: 0,
             read_pos: 0,
             pending_write: None,
+            closing: false,
         })
     }
 
