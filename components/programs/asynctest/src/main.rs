@@ -52,7 +52,15 @@ pub extern "C" fn main() {
         passed: 0,
         failed: 0,
     };
-    exec::block_on(run(&mut report));
+    if idos_sdk::env::args().nth(1) == Some("eth") {
+        // Not part of the default run: it takes packets away from the net
+        // stack, and needs traffic arriving on the wire to finish.
+        exec::block_on(async {
+            report.check("overlapping device reads", overlapping_reads().await);
+        });
+    } else {
+        exec::block_on(run(&mut report));
+    }
     let summary = format!("done: {} passed, {} failed", report.passed, report.failed);
     report.logger.log(&summary);
     report.logger.flush();
@@ -191,6 +199,26 @@ async fn message_source() -> bool {
         }
     }
     timed_out && received == [1, 2, 3]
+}
+
+async fn overlapping_reads() -> bool {
+    let first = create_file_handle();
+    let second = create_file_handle();
+    if exec::open(first, "DEV:\\ETH", 0).await.0.is_err()
+        || exec::open(second, "DEV:\\ETH", 0).await.0.is_err()
+    {
+        return false;
+    }
+    let reads = exec::join(
+        exec::read(first, vec![0u8; 2048], 0),
+        exec::read(second, vec![0u8; 2048], 0),
+    );
+    match exec::select(reads, exec::sleep(15000)).await {
+        Either::Left(((first, _), (second, _))) => {
+            matches!(first, Ok(len) if len > 0) && matches!(second, Ok(len) if len > 0)
+        }
+        Either::Right(()) => false,
+    }
 }
 
 async fn pipe() -> bool {

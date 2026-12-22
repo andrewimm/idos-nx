@@ -57,7 +57,7 @@ impl Drop for MmioRegion {
     fn drop(&mut self) {
         // find the start of the page, and the total mapping length
         let page_start = self.base_vaddr & 0xffff_f000;
-        let mapping_length = (self.base_vaddr + self.length + 0xfff) & 0xffff_f000 - page_start;
+        let mapping_length = ((self.base_vaddr + self.length + 0xfff) & 0xffff_f000) - page_start;
         unmap_memory(page_start, mapping_length).unwrap();
     }
 }

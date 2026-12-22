@@ -1,12 +1,14 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
 extern crate idos_api;
 extern crate idos_sdk;
 
 mod controller;
 mod driver;
 
+use alloc::collections::VecDeque;
 use core::sync::atomic::AtomicU32;
 
 use controller::E1000Controller;
@@ -29,10 +31,18 @@ use idos_api::{
 use idos_sdk::exec::{self, Either};
 use idos_sdk::log::SysLogger;
 
+#[derive(Copy, Clone)]
+struct PendingRead {
+    buffer_ptr: *mut u8,
+    buffer_len: usize,
+    request_id: u32,
+}
+
 struct EthernetDevice {
     driver: EthernetDriver,
     next_instance: AtomicU32,
-    pending_read: Option<(*mut u8, usize, u32)>,
+    /// Reads that arrived while no packet was available, oldest first.
+    pending_reads: VecDeque<PendingRead>,
     log: SysLogger,
 }
 
@@ -41,7 +51,7 @@ impl EthernetDevice {
         Self {
             driver,
             next_instance: AtomicU32::new(1),
-            pending_read: None,
+            pending_reads: VecDeque::new(),
             log: SysLogger::new("E1000"),
         }
     }
@@ -53,11 +63,16 @@ impl EthernetDevice {
             DriverCommand::Read => {
                 let buffer_ptr = message.args[1] as *mut u8;
                 let buffer_len = message.args[2] as usize;
-                if let Some(response) = self.read(buffer_ptr, buffer_len) {
-                    return Some(response);
+                if self.pending_reads.is_empty() {
+                    if let Some(response) = self.read(buffer_ptr, buffer_len) {
+                        return Some(response);
+                    }
                 }
-                self.pending_read
-                    .replace((buffer_ptr, buffer_len, message.unique_id));
+                self.pending_reads.push_back(PendingRead {
+                    buffer_ptr,
+                    buffer_len,
+                    request_id: message.unique_id,
+                });
                 None
             }
             DriverCommand::Write => {
@@ -73,14 +88,12 @@ impl EthernetDevice {
         if self.driver.get_interrupt_cause() == 0 {
             return;
         }
-        if self.driver.get_next_rx_buffer().is_none() {
-            return;
-        }
-        if let Some((buffer_ptr, buffer_len, unique_id)) = self.pending_read.take() {
-            match self.read(buffer_ptr, buffer_len) {
-                Some(response) => send_response(unique_id, response),
-                None => self.pending_read = Some((buffer_ptr, buffer_len, unique_id)),
-            }
+        while let Some(pending) = self.pending_reads.front().copied() {
+            let Some(response) = self.read(pending.buffer_ptr, pending.buffer_len) else {
+                break;
+            };
+            self.pending_reads.pop_front();
+            send_response(pending.request_id, response);
         }
     }
 

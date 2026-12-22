@@ -28,6 +28,9 @@ pub mod gpu;
 pub mod request;
 pub mod virtio;
 
+/// How long the device may go without completing any part of a request.
+const REQUEST_TIMEOUT_MS: u32 = 5000;
+
 #[no_mangle]
 pub extern "C" fn main() {
     let args_reader = Handle::new(0);
@@ -45,6 +48,22 @@ pub extern "C" fn main() {
     let _ = close_sync(args_reader);
 
     let mut logger = SysLogger::new("VIRTGPU");
+    if let Err(reason) = run(&query, response_writer, &mut logger) {
+        logger.log(reason);
+        logger.flush();
+        // The kernel waits on this pipe whether or not the driver came up.
+        let _ = write_sync(response_writer, &[1], 0);
+        let _ = close_sync(response_writer);
+    }
+}
+
+/// Bring the device up and serve requests. Only returns early, with the
+/// reason, if the driver could not start.
+fn run(
+    query: &PciDeviceQuery,
+    response_writer: Handle,
+    logger: &mut SysLogger,
+) -> Result<(), &'static str> {
     logger.log("Initializing... searching config space");
 
     let mut config_iter = self::virtio::transport::config_iterator(
@@ -56,11 +75,7 @@ pub extern "C" fn main() {
     let mut virtio_config =
         match self::virtio::device::VirtioConfig::from_config_iterator(&mut config_iter) {
             Some(config) => config,
-            None => {
-                logger.log("Failed to build VirtioConfig from PCI config");
-                logger.flush();
-                return;
-            }
+            None => return Err("Failed to build VirtioConfig from PCI config"),
         };
 
     let common_config: &mut VirtioPciCommonConfig = virtio_config
@@ -69,9 +84,7 @@ pub extern "C" fn main() {
 
     // request features: none in first window, only VERSION_1 in second window
     if !common_config.request_features(&[0u32, 1u32]) {
-        logger.log("Failed to negotiate features with Virtio device");
-        logger.flush();
-        return;
+        return Err("Failed to negotiate features with Virtio device");
     }
     let mut command_queue = common_config.create_queue::<16>(0);
     // optional: set flags here
@@ -95,9 +108,7 @@ pub extern "C" fn main() {
     let mut driver_state = DriverState::new();
 
     if idos_api::graphics::register_graphics_driver().is_err() {
-        logger.log("Another graphics driver is already registered, exiting");
-        logger.flush();
-        return;
+        return Err("Another graphics driver is already registered, exiting");
     }
     logger.log("driver now ready, waiting for commands");
     logger.flush();
@@ -110,6 +121,8 @@ pub extern "C" fn main() {
         let _ = write_sync(response_writer, &[0], 0);
         let _ = close_sync(response_writer);
 
+        let mut device_failed = false;
+
         // Requests are sent to the device one at a time. Anything that
         // arrives while a request is in flight waits in the message queue.
         loop {
@@ -117,7 +130,7 @@ pub extern "C" fn main() {
                 Either::Left(Ok(_)) => {
                     // nothing is in flight, but the line may be shared and
                     // still has to be acknowledged
-                    service_interrupt(isr_ptr, &mut command_queue, &mut logger, None);
+                    service_interrupt(isr_ptr, &mut command_queue, logger, None);
                     interrupts.ack();
                     continue;
                 }
@@ -134,6 +147,10 @@ pub extern "C" fn main() {
                 logger.log("Failed to map signal page");
                 continue;
             };
+            if device_failed {
+                signal.write(SIGNAL_ERROR);
+                continue;
+            }
             let Ok(request) = convert_raw_message_to_request(&message) else {
                 // use the signal to send back an error code
                 signal.write(SIGNAL_ERROR);
@@ -155,12 +172,23 @@ pub extern "C" fn main() {
             if !active.is_complete() {
                 command_queue.notify();
             }
-            while !active.is_complete() {
-                if interrupts.next().await.is_err() {
-                    return;
+            while !active.is_complete() && !device_failed {
+                let answer = exec::select(interrupts.next(), exec::sleep(REQUEST_TIMEOUT_MS));
+                match answer.await {
+                    Either::Left(Ok(_)) => {
+                        service_interrupt(isr_ptr, &mut command_queue, logger, Some(&mut active));
+                        interrupts.ack();
+                    }
+                    Either::Left(Err(_)) => return,
+                    Either::Right(()) => device_failed = true,
                 }
-                service_interrupt(isr_ptr, &mut command_queue, &mut logger, Some(&mut active));
-                interrupts.ack();
+            }
+            if device_failed {
+                // The device can still write its answer into the arena at
+                // any time, so nothing more can safely be sent to it.
+                logger.log("Device did not answer a request, failing all further requests");
+                active.signal.write(SIGNAL_ERROR);
+                continue;
             }
             active.respond(&mut driver_state);
 
@@ -169,6 +197,7 @@ pub extern "C" fn main() {
             command_arena.reset();
         }
     });
+    Ok(())
 }
 
 fn service_interrupt(
