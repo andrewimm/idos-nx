@@ -29,34 +29,21 @@ use idos_api::{
     io::{
         driver::DriverCommand,
         error::{IoError, IoResult},
-        read_message_op,
         sync::{close_sync, write_sync},
-        AsyncOp, Handle, Message, ASYNC_OP_READ,
+        Handle, Message,
     },
     syscall::{
         exec::yield_coop,
-        io::{
-            append_io_op, block_on_wake_set, create_message_queue_handle, create_wake_set,
-            driver_io_complete, open_irq_handle, register_dev,
-        },
+        io::{create_message_queue_handle, driver_io_complete, open_irq_handle, register_dev},
         memory::map_dma_memory,
     },
 };
+use idos_sdk::exec::{self, Either, Irqs};
 use idos_sdk::log::SysLogger;
 
-/// Polls the IRQ handle until an interrupt fires, then acknowledges it.
-/// Used both during init and during normal I/O operations.
-fn wait_irq(interrupt_handle: Handle, irq_buf: &mut [u8; 1], wake_set: Handle) {
-    let irq_read = AsyncOp::new(ASYNC_OP_READ, irq_buf.as_mut_ptr() as u32, 1, 0);
-    append_io_op(interrupt_handle, &irq_read, Some(wake_set));
-    loop {
-        if irq_read.is_complete() {
-            let _ = write_sync(interrupt_handle, &[], 0);
-            return;
-        }
-        block_on_wake_set(wake_set, Some(100));
-    }
-}
+/// How long the controller gets to raise its interrupt after a command. A
+/// seek across the whole disk plus spin-up fits well inside this.
+const IRQ_TIMEOUT_MS: u32 = 3000;
 
 struct FloppyDeviceDriver {
     controller: FloppyController,
@@ -65,18 +52,15 @@ struct FloppyDeviceDriver {
     attached: [DriveType; 2],
     selected_drive: Option<DriveSelect>,
 
-    interrupt_handle: Handle,
-    irq_wake_set: Handle,
-    irq_buf: [u8; 1],
+    interrupts: Irqs,
 
     next_instance: AtomicU32,
     open_instances: BTreeMap<u32, OpenFile>,
 }
 
 impl FloppyDeviceDriver {
-    fn new(interrupt_handle: Handle) -> Self {
+    fn new(interrupts: Irqs) -> Self {
         let (dma_vaddr, dma_paddr) = map_dma_memory(0x1000).unwrap();
-        let irq_wake_set = create_wake_set();
 
         Self {
             controller: FloppyController::new(),
@@ -85,24 +69,28 @@ impl FloppyDeviceDriver {
             attached: [DriveType::None, DriveType::None],
             selected_drive: None,
 
-            interrupt_handle,
-            irq_wake_set,
-            irq_buf: [0],
+            interrupts,
 
             next_instance: AtomicU32::new(1),
             open_instances: BTreeMap::new(),
         }
     }
 
-    fn wait_irq(&mut self) {
-        wait_irq(self.interrupt_handle, &mut self.irq_buf, self.irq_wake_set);
+    async fn wait_irq(&mut self) -> Result<(), ControllerError> {
+        match exec::select(self.interrupts.next(), exec::sleep(IRQ_TIMEOUT_MS)).await {
+            Either::Left(Ok(_)) => {
+                self.interrupts.ack();
+                Ok(())
+            }
+            _ => Err(ControllerError::InterruptTimeout),
+        }
     }
 
     fn set_device(&mut self, index: usize, drive_type: DriveType) {
         self.attached[index] = drive_type;
     }
 
-    fn init(&mut self) -> Result<(), ControllerError> {
+    async fn init(&mut self) -> Result<(), ControllerError> {
         let mut response = [0];
 
         self.controller.send_command(Command::Version, &[])?;
@@ -118,30 +106,30 @@ impl FloppyDeviceDriver {
             return Err(ControllerError::InvalidResponse);
         }
 
-        self.reset()?;
+        self.reset().await?;
 
         match self.attached[0] {
             DriveType::None => (),
             _ => {
                 self.controller.ensure_motor_on(DriveSelect::Primary);
-                self.recalibrate(DriveSelect::Primary)?;
+                self.recalibrate(DriveSelect::Primary).await?;
             }
         }
         match self.attached[1] {
             DriveType::None => (),
             _ => {
                 self.controller.ensure_motor_on(DriveSelect::Secondary);
-                self.recalibrate(DriveSelect::Secondary)?;
+                self.recalibrate(DriveSelect::Secondary).await?;
             }
         }
         Ok(())
     }
 
-    fn reset(&mut self) -> Result<(), ControllerError> {
+    async fn reset(&mut self) -> Result<(), ControllerError> {
         self.controller.dor_write(0);
         yield_coop();
         self.controller.dor_write(0x0c);
-        self.wait_irq();
+        self.wait_irq().await?;
 
         let mut sense = [0, 0];
         for _ in 0..4 {
@@ -170,12 +158,12 @@ impl FloppyDeviceDriver {
         self.selected_drive = Some(drive);
     }
 
-    fn recalibrate(&mut self, drive: DriveSelect) -> Result<(), ControllerError> {
+    async fn recalibrate(&mut self, drive: DriveSelect) -> Result<(), ControllerError> {
         self.select_drive(drive);
         for _ in 0..2 {
             self.controller
                 .send_command(Command::Recalibrate, &[0])?;
-            self.wait_irq();
+            self.wait_irq().await?;
 
             let mut st0 = [0, 0];
             self.controller
@@ -189,14 +177,18 @@ impl FloppyDeviceDriver {
         Ok(())
     }
 
-    fn send_command(&mut self, command: Command, params: &[u8]) -> Result<(), ControllerError> {
+    async fn send_command(
+        &mut self,
+        command: Command,
+        params: &[u8],
+    ) -> Result<(), ControllerError> {
         if self.controller.get_status() & 0xc0 != 0x80 {
-            self.reset()?;
+            self.reset().await?;
         }
         self.controller.send_command(command, params)
     }
 
-    fn dma_transfer(
+    async fn dma_transfer(
         &mut self,
         command: Command,
         drive: DriveSelect,
@@ -219,9 +211,10 @@ impl FloppyDeviceDriver {
                 0x1b,
                 0xff,
             ],
-        )?;
+        )
+        .await?;
 
-        self.wait_irq();
+        self.wait_irq().await?;
         let mut response = [0, 0, 0, 0, 0, 0, 0];
         self.controller.get_response(&mut response)?;
         Ok(())
@@ -256,7 +249,7 @@ impl FloppyDeviceDriver {
         Ok(instance)
     }
 
-    fn read_blocks(&mut self, instance: u32, buffer: &mut [u8], offset: u32) -> IoResult {
+    async fn read_blocks(&mut self, instance: u32, buffer: &mut [u8], offset: u32) -> IoResult {
         if buffer.is_empty() {
             return Ok(0);
         }
@@ -290,6 +283,7 @@ impl FloppyDeviceDriver {
 
             self.dma_prepare(sector_count, 0x56);
             self.dma_transfer(Command::ReadData, drive_select, chs)
+                .await
                 .map_err(|_| IoError::FileSystemError)?;
 
             let dma_buffer = self.get_dma_buffer();
@@ -306,7 +300,7 @@ impl FloppyDeviceDriver {
         Ok(total as u32)
     }
 
-    fn write_blocks(&mut self, instance: u32, buffer: &[u8], offset: u32) -> IoResult {
+    async fn write_blocks(&mut self, instance: u32, buffer: &[u8], offset: u32) -> IoResult {
         if buffer.is_empty() {
             return Ok(0);
         }
@@ -345,6 +339,7 @@ impl FloppyDeviceDriver {
             if write_offset != 0 || copy_len % geometry::SECTOR_SIZE != 0 {
                 self.dma_prepare(sector_count, 0x56);
                 self.dma_transfer(Command::ReadData, drive_select, chs)
+                    .await
                     .map_err(|_| IoError::FileSystemError)?;
             }
 
@@ -354,6 +349,7 @@ impl FloppyDeviceDriver {
 
             self.dma_prepare(sector_count, 0x5A);
             self.dma_transfer(Command::WriteData, drive_select, chs)
+                .await
                 .map_err(|_| IoError::FileSystemError)?;
 
             buf_offset += copy_len;
@@ -394,10 +390,13 @@ pub extern "C" fn main() {
         (irq_buf[0], Handle::new(1))
     };
 
-    let mut log = SysLogger::new("FDDEV");
+    let log = SysLogger::new("FDDEV");
 
-    let interrupt_handle = open_irq_handle(irq);
-    let mut driver = FloppyDeviceDriver::new(interrupt_handle);
+    exec::block_on(run(irq, response_writer, log));
+}
+
+async fn run(irq: u8, response_writer: Handle, mut log: SysLogger) {
+    let mut driver = FloppyDeviceDriver::new(exec::irqs(open_irq_handle(irq)));
 
     // Detect drives from CMOS
     let mut fd_count: u8 = 0;
@@ -422,7 +421,7 @@ pub extern "C" fn main() {
     }
 
     // Initialize controller (needs working IRQs for reset + recalibrate)
-    match driver.init() {
+    match driver.init().await {
         Ok(_) => log.log("Floppy controller initialized"),
         Err(_) => log.log("Failed to init floppy controller"),
     }
@@ -431,25 +430,10 @@ pub extern "C" fn main() {
     let _ = write_sync(response_writer, &[fd_count], 0);
     let _ = close_sync(response_writer);
 
-    // Enter message loop
-    let messages_handle = create_message_queue_handle();
-    let wake_set = create_wake_set();
-
-    let mut incoming_message = Message::empty();
-    let mut message_read = read_message_op(&mut incoming_message);
-    append_io_op(messages_handle, &message_read, Some(wake_set));
-
-    loop {
-        if message_read.is_complete() {
-            let request_id = incoming_message.unique_id;
-            let result = handle_driver_request(&mut driver, &incoming_message);
-            driver_io_complete(request_id, result);
-
-            message_read = read_message_op(&mut incoming_message);
-            append_io_op(messages_handle, &message_read, Some(wake_set));
-        } else {
-            block_on_wake_set(wake_set, None);
-        }
+    let mut requests = exec::messages(create_message_queue_handle());
+    while let Ok((_, message)) = requests.next().await {
+        let result = handle_driver_request(&mut driver, &message).await;
+        driver_io_complete(message.unique_id, result);
     }
 }
 
@@ -463,7 +447,7 @@ fn parse_u8(s: &str) -> u8 {
     result
 }
 
-fn handle_driver_request(driver: &mut FloppyDeviceDriver, message: &Message) -> IoResult {
+async fn handle_driver_request(driver: &mut FloppyDeviceDriver, message: &Message) -> IoResult {
     match DriverCommand::from_u32(message.message_type) {
         DriverCommand::OpenRaw => {
             let sub_driver = message.args[0];
@@ -475,7 +459,7 @@ fn handle_driver_request(driver: &mut FloppyDeviceDriver, message: &Message) -> 
             let buffer_len = message.args[2] as usize;
             let offset = message.args[3];
             let buffer = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, buffer_len) };
-            driver.read_blocks(instance, buffer, offset)
+            driver.read_blocks(instance, buffer, offset).await
         }
         DriverCommand::Write => {
             let instance = message.args[0];
@@ -483,7 +467,7 @@ fn handle_driver_request(driver: &mut FloppyDeviceDriver, message: &Message) -> 
             let buffer_len = message.args[2] as usize;
             let offset = message.args[3];
             let buffer = unsafe { core::slice::from_raw_parts(buffer_ptr, buffer_len) };
-            driver.write_blocks(instance, buffer, offset)
+            driver.write_blocks(instance, buffer, offset).await
         }
         DriverCommand::Close => {
             let instance = message.args[0];

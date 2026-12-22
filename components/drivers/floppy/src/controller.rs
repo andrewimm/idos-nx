@@ -118,6 +118,7 @@ pub enum ControllerError {
     NotReadyForParam,
     ReadyTimeout,
     UnsupportedController,
+    InterruptTimeout,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]

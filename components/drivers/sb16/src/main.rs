@@ -17,18 +17,15 @@ use idos_api::{
     io::{
         driver::DriverCommand,
         error::{IoError, IoResult},
-        read_message_op,
         sync::{close_sync, write_sync},
-        AsyncOp, Handle, Message, ASYNC_OP_READ,
+        Handle, Message,
     },
     syscall::{
-        io::{
-            append_io_op, block_on_wake_set, create_message_queue_handle, create_wake_set,
-            driver_io_complete, open_irq_handle, register_dev,
-        },
+        io::{create_message_queue_handle, driver_io_complete, open_irq_handle, register_dev},
         memory::map_dma_memory,
     },
 };
+use idos_sdk::exec::{self, Either};
 use idos_sdk::log::SysLogger;
 
 /// Sample rate in Hz
@@ -54,18 +51,13 @@ struct SB16Driver {
     current_half: bool, // false = first half just played, true = second half
     playing: bool,
 
-    interrupt_handle: Handle,
-    irq_wake_set: Handle,
-    irq_buf: [u8; 1],
-
     streams: [Option<AudioStream>; MAX_STREAMS],
     next_instance: AtomicU32,
 }
 
 impl SB16Driver {
-    fn new(dsp_base: u16, interrupt_handle: Handle) -> Self {
+    fn new(dsp_base: u16) -> Self {
         let (dma_vaddr, dma_paddr) = map_dma_memory(DMA_BUFFER_BYTES as u32).unwrap();
-        let irq_wake_set = create_wake_set();
 
         // Zero the DMA buffer
         let dma_buf = unsafe {
@@ -79,10 +71,6 @@ impl SB16Driver {
             dma_paddr,
             current_half: false,
             playing: false,
-
-            interrupt_handle,
-            irq_wake_set,
-            irq_buf: [0],
 
             streams: Default::default(),
             next_instance: AtomicU32::new(1),
@@ -226,6 +214,29 @@ impl SB16Driver {
         }
     }
 
+    fn handle_request(&mut self, message: Message) {
+        let request_id = message.unique_id;
+        match DriverCommand::from_u32(message.message_type) {
+            DriverCommand::OpenRaw => driver_io_complete(request_id, self.open()),
+            DriverCommand::Write => {
+                let instance = message.args[0];
+                let buffer_ptr = message.args[1] as *const u8;
+                let buffer_len = message.args[2] as usize;
+                let buffer = unsafe { core::slice::from_raw_parts(buffer_ptr, buffer_len) };
+
+                // A write that doesn't fit yet is completed from handle_irq
+                // once the ring buffer drains.
+                if let Some(result) = self.write_audio(instance, buffer, request_id) {
+                    driver_io_complete(request_id, result);
+                }
+            }
+            DriverCommand::Close => {
+                driver_io_complete(request_id, self.close_stream(message.args[0]))
+            }
+            _ => driver_io_complete(request_id, Err(IoError::UnsupportedOperation)),
+        }
+    }
+
     fn has_active_streams(&self) -> bool {
         self.streams.iter().any(|s| s.is_some())
     }
@@ -358,7 +369,7 @@ pub extern "C" fn main() {
     log.log_fmt(format_args!("SB16: IRQ={} base={:#X}", irq, base_port));
 
     let interrupt_handle = open_irq_handle(irq);
-    let mut driver = SB16Driver::new(base_port, interrupt_handle);
+    let mut driver = SB16Driver::new(base_port);
 
     if !driver.init(&mut log) {
         log.log("SB16: initialization failed, exiting");
@@ -370,65 +381,23 @@ pub extern "C" fn main() {
     register_dev("AUDIO");
     log.log("SB16: registered DEV:\\AUDIO");
 
-    // Signal ready
-    let _ = write_sync(response_writer, &[1], 0);
-    let _ = close_sync(response_writer);
+    exec::block_on(async {
+        let mut interrupts = exec::irqs(interrupt_handle);
+        let mut requests = exec::messages(create_message_queue_handle());
 
-    // Event loop: listen for IRQs and driver messages
-    let messages_handle = create_message_queue_handle();
-    let wake_set = create_wake_set();
+        // Signal ready
+        let _ = write_sync(response_writer, &[1], 0);
+        let _ = close_sync(response_writer);
 
-    let mut incoming_message = Message::empty();
-    let mut interrupt_ready: [u8; 1] = [0];
-
-    let mut message_read = read_message_op(&mut incoming_message);
-    append_io_op(messages_handle, &message_read, Some(wake_set));
-    let mut interrupt_read =
-        AsyncOp::new(ASYNC_OP_READ, interrupt_ready.as_mut_ptr() as u32, 1, 0);
-    append_io_op(interrupt_handle, &interrupt_read, Some(wake_set));
-
-    loop {
-        if interrupt_read.is_complete() {
-            let _ = write_sync(interrupt_handle, &[], 0);
-            driver.handle_irq();
-
-            interrupt_read =
-                AsyncOp::new(ASYNC_OP_READ, interrupt_ready.as_mut_ptr() as u32, 1, 0);
-            append_io_op(interrupt_handle, &interrupt_read, Some(wake_set));
-        } else if message_read.is_complete() {
-            let request_id = incoming_message.unique_id;
-
-            match DriverCommand::from_u32(incoming_message.message_type) {
-                DriverCommand::OpenRaw => {
-                    let result = driver.open();
-                    driver_io_complete(request_id, result);
+        loop {
+            match exec::select(interrupts.next(), requests.next()).await {
+                Either::Left(Ok(_)) => {
+                    interrupts.ack();
+                    driver.handle_irq();
                 }
-                DriverCommand::Write => {
-                    let instance = incoming_message.args[0];
-                    let buffer_ptr = incoming_message.args[1] as *const u8;
-                    let buffer_len = incoming_message.args[2] as usize;
-                    let buffer =
-                        unsafe { core::slice::from_raw_parts(buffer_ptr, buffer_len) };
-
-                    if let Some(result) = driver.write_audio(instance, buffer, request_id) {
-                        driver_io_complete(request_id, result);
-                    }
-                    // If None, the write is pending — will be completed on IRQ
-                }
-                DriverCommand::Close => {
-                    let instance = incoming_message.args[0];
-                    let result = driver.close_stream(instance);
-                    driver_io_complete(request_id, result);
-                }
-                _ => {
-                    driver_io_complete(request_id, Err(IoError::UnsupportedOperation));
-                }
+                Either::Right(Ok((_, message))) => driver.handle_request(message),
+                _ => return,
             }
-
-            message_read = read_message_op(&mut incoming_message);
-            append_io_op(messages_handle, &message_read, Some(wake_set));
-        } else {
-            block_on_wake_set(wake_set, None);
         }
-    }
+    });
 }
