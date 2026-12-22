@@ -80,8 +80,11 @@ pub mod sync_fs {
             Some(Ok(buffer.len() as u32))
         }
 
-        fn close(&self, _instance: u32, _io_callback: AsyncIOCallback) -> Option<IoResult> {
-            panic!("not implemented");
+        fn close(&self, instance: u32, _io_callback: AsyncIOCallback) -> Option<IoResult> {
+            match self.open_files.write().remove(&instance) {
+                Some(_) => Some(Ok(1)),
+                None => Some(Err(IoError::FileHandleInvalid)),
+            }
         }
 
         fn share(

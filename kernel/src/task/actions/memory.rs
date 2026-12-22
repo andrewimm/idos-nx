@@ -370,30 +370,49 @@ mod tests {
     }
 
     #[test_case]
-    fn test_mmap_file_unmap_then_remap_gets_new_frame() {
+    fn test_mmap_file_unmap_untracks_frame() {
         // After unmapping a file-backed region, the tracked frame should be
-        // cleared (assuming ref count drops to zero). Re-mapping and paging
-        // the same file should allocate a fresh frame.
+        // cleared (assuming ref count drops to zero), and re-mapping the same
+        // file should page it in again.
         // Uses a unique path so this test gets its own mapping token,
         // avoiding interference from other tests that map "MYFILE".
+        use crate::task::memory::get_file_backed_page;
+
         let vaddr1 = super::map_file(None, 0x1000, "ATEST:\\UNMAP_TEST", 0, true).unwrap();
         let buffer1 = unsafe { core::slice::from_raw_parts(vaddr1.as_ptr::<u8>(), 0x1000) };
         assert_eq!(&buffer1[0..9], b"PAGE DATA");
         let paddr1 =
             crate::task::paging::maybe_get_current_physical_address(vaddr1).unwrap();
 
+        let (driver_id, mapping_token) = {
+            let task_lock = crate::task::switching::get_current_task();
+            let task = task_lock.read();
+            let region = task
+                .memory_mapping
+                .get_mapping_containing_address(&vaddr1)
+                .unwrap();
+            match &region.backed_by {
+                super::MemoryBacking::FileBacked {
+                    driver_id,
+                    mapping_token,
+                    ..
+                } => (*driver_id, *mapping_token),
+                _ => panic!("expected a file-backed mapping"),
+            }
+        };
+        assert_eq!(
+            get_file_backed_page(driver_id, mapping_token, 0),
+            Some(paddr1)
+        );
+
         // Unmap the region — this should release the frame and untrack it
         super::unmap_memory(vaddr1, 0x1000).unwrap();
+        assert_eq!(get_file_backed_page(driver_id, mapping_token, 0), None);
 
         // Re-map the same file
         let vaddr2 = super::map_file(None, 0x1000, "ATEST:\\UNMAP_TEST", 0, true).unwrap();
         let buffer2 = unsafe { core::slice::from_raw_parts(vaddr2.as_ptr::<u8>(), 0x1000) };
         assert_eq!(&buffer2[0..9], b"PAGE DATA");
-        let paddr2 =
-            crate::task::paging::maybe_get_current_physical_address(vaddr2).unwrap();
-
-        // The frame should be different because the old one was untracked
-        assert_ne!(paddr1, paddr2);
     }
 
     #[test_case]
