@@ -10,6 +10,7 @@ use crate::{
         handle::Handle,
     },
     task::{
+        actions::memory::{finish_file_mapping, PendingMapping},
         actions::send_message, id::TaskID, map::get_task, scheduling::reenqueue_task,
         switching::get_current_id,
     },
@@ -33,19 +34,38 @@ struct IncomingRequest {
     // the actual action data:
     /// The action to encode and send to the driver
     pub action: DriverIoAction,
+    /// Set for a request for a mapping token, which is settled through this
+    /// and not through an IO handle
+    pub mapping: Option<PendingMapping>,
 }
 
 static PENDING_REQUESTS: Mutex<BTreeMap<u32, IncomingRequest>> = Mutex::new(BTreeMap::new());
 static NEXT_REQUEST: AtomicU32 = AtomicU32::new(0);
 
 pub fn send_async_request(driver_id: TaskID, io_callback: AsyncIOCallback, action: DriverIoAction) {
-    let request = IncomingRequest {
+    send_request(IncomingRequest {
         driver_id,
         source_task: io_callback.0,
         source_io: io_callback.1,
         source_op: io_callback.2,
         action,
-    };
+        mapping: None,
+    });
+}
+
+pub fn send_mapping_request(driver_id: TaskID, action: DriverIoAction, pending: PendingMapping) {
+    send_request(IncomingRequest {
+        driver_id,
+        source_task: get_current_id(),
+        source_io: 0,
+        source_op: AsyncOpID::new(0),
+        action,
+        mapping: Some(pending),
+    });
+}
+
+fn send_request(request: IncomingRequest) {
+    let driver_id = request.driver_id;
     let request_id = NEXT_REQUEST.fetch_add(1, Ordering::SeqCst);
     let message = request.action.encode_to_message(request_id);
     PENDING_REQUESTS.lock().insert(request_id, request);
@@ -61,6 +81,10 @@ pub fn request_complete(request_id: u32, return_value: IoResult) {
     if request.driver_id != current_id {
         // TODO: shouldn't be a panic, should be an error
         panic!("Can't respond to a request for a different driver");
+    }
+    if let Some(pending) = request.mapping {
+        finish_file_mapping(pending, return_value);
+        return;
     }
     let Some(task_lock) = get_task(request.source_task) else {
         return;

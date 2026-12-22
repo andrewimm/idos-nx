@@ -14,7 +14,7 @@ use crate::{
         actions::{
             self,
             lifecycle::InMemoryArgsIterator,
-            memory::{map_file, map_memory, unmap_memory},
+            memory::{map_memory, submit_file_mapping, unmap_memory},
             send_message,
         },
         id::TaskID,
@@ -520,7 +520,12 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
             };
             let file_offset = mapping.file_offset;
             let shared = mapping.flags & idos_api::syscall::memory::MMAP_SHARED != 0;
-            match map_file(address, size, path, file_offset, shared) {
+            let op = unsafe { &*(registers.ecx as *const AsyncOp) };
+            let wake_set = match registers.edx {
+                0xffff_ffff => None,
+                edx => Some(Handle::new(edx as usize)),
+            };
+            match submit_file_mapping(address, size, path, file_offset, shared, op, wake_set) {
                 Ok(vaddr) => {
                     registers.eax = vaddr.into();
                 }

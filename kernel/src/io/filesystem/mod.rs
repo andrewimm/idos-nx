@@ -21,7 +21,9 @@ use spin::{Once, RwLock};
 use crate::files::path::Path;
 use crate::memory::address::{PhysicalAddress, VirtualAddress};
 use crate::memory::shared::{release_buffer, share_buffer};
-use crate::task::actions::memory::{map_memory, unmap_memory};
+use crate::task::actions::memory::{
+    finish_file_mapping, map_memory, unmap_memory, PendingMapping,
+};
 use crate::task::id::TaskID;
 use crate::task::switching::get_current_id;
 
@@ -30,7 +32,7 @@ use self::driver::{AsyncIOCallback, DriverID, DriverType, InstalledDriver};
 
 use super::async_io::AsyncOpID;
 use super::driver::comms::DriverIoAction;
-use super::driver::pending::send_async_request;
+use super::driver::pending::{send_async_request, send_mapping_request};
 
 static INSTALLED_DRIVERS: RwLock<BTreeMap<u32, (String, DriverType)>> =
     RwLock::new(BTreeMap::new());
@@ -490,15 +492,15 @@ pub fn driver_ioctl(
     })
 }
 
-pub fn driver_create_mapping(id: DriverID, path: Path) -> Option<IoResult> {
-    with_driver(id, |driver| match driver {
-        DriverType::KernelFilesystem(d) | DriverType::KernelDevice(d) => {
-            match d.create_mapping(path.as_str()) {
-                Some(Ok(token)) => Some(Ok(*token)),
-                Some(Err(e)) => Some(Err(e)),
-                None => None,
-            }
-        }
+/// Ask a driver for a mapping token. The answer is delivered through
+/// `finish_file_mapping`, either before this returns or when a userspace
+/// driver replies.
+pub fn driver_create_mapping(id: DriverID, path: Path, pending: PendingMapping) {
+    let mut pending = Some(pending);
+    let immediate = with_driver(id, |driver| match driver {
+        DriverType::KernelFilesystem(d) | DriverType::KernelDevice(d) => d
+            .create_mapping(path.as_str())
+            .map(|result| result.map(|token| *token)),
         DriverType::TaskDevice(task_id, sub_id) => {
             // let's avoid allocating memory to pass the sub_id
             // Without implementing a separate enum value, we can pass it
@@ -509,8 +511,7 @@ pub fn driver_create_mapping(id: DriverID, path: Path) -> Option<IoResult> {
                 path_str_vaddr: VirtualAddress::new(*sub_id),
                 path_str_len: 0,
             };
-            let io_callback: AsyncIOCallback = (get_current_id(), 0, AsyncOpID::new(0));
-            send_async_request(*task_id, io_callback, action);
+            send_mapping_request(*task_id, action, pending.take().unwrap());
             None
         }
         DriverType::TaskFilesystem(task_id) => {
@@ -540,11 +541,13 @@ pub fn driver_create_mapping(id: DriverID, path: Path) -> Option<IoResult> {
                     path_str_len: path_len,
                 }
             };
-            let io_callback: AsyncIOCallback = (get_current_id(), 0, AsyncOpID::new(0));
-            send_async_request(*task_id, io_callback, action);
+            send_mapping_request(*task_id, action, pending.take().unwrap());
             None
         }
-    })
+    });
+    if let Some(pending) = pending {
+        finish_file_mapping(pending, immediate.unwrap_or(Err(IoError::OperationFailed)));
+    }
 }
 
 pub fn driver_page_in_file(

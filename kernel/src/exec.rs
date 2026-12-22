@@ -16,7 +16,7 @@ use spin::rwlock::RwLock;
 
 use crate::{
     io::{
-        filesystem::{driver::DriverID, driver_create_mapping},
+        filesystem::driver::DriverID,
         handle::Handle,
     },
     log::TaggedLogger,
@@ -28,7 +28,7 @@ use crate::{
         actions::{
             handle::create_file_handle,
             io::{close_sync, open_sync, read_struct_sync, read_sync},
-            memory::map_memory_for_task,
+            memory::{map_memory_for_task, request_mapping_token},
         },
         id::TaskID,
         map::get_task,
@@ -378,24 +378,9 @@ fn parse_and_cache_loader(loader_path: &'static str) -> Result<CachedLoader, Exe
     let (driver_id, relative_path) =
         crate::io::prepare_file_path(loader_path).map_err(|_| ExecError::LoaderNotFound)?;
 
-    let result = match driver_create_mapping(driver_id, relative_path) {
-        Some(immediate) => immediate,
-        None => {
-            // Async driver — need to suspend and wait, same as map_file_for_task
-            let task_lock = crate::task::switching::get_current_task();
-            task_lock.write().begin_file_mapping_request();
-            crate::task::actions::yield_coop();
-            let last_result = task_lock.write().last_map_result.take();
-            match last_result {
-                Some(r) => r,
-                None => return Err(ExecError::LoaderNotFound),
-            }
-        }
-    };
-    let mapping_token = match result {
-        Ok(token) => DriverMappingToken::new(token),
-        Err(_) => return Err(ExecError::LoaderNotFound),
-    };
+    let mapping_token = request_mapping_token(driver_id, relative_path)
+        .map(DriverMappingToken::new)
+        .map_err(|_| ExecError::LoaderNotFound)?;
 
     // Build cached segment list from PT_LOAD headers, merging segments that
     // overlap after page-alignment (e.g. a read-only data segment and a code

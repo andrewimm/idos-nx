@@ -107,6 +107,9 @@ pub enum MemoryBacking {
         /// If false, each mapping gets its own writable copy.
         shared: bool,
     },
+    /// An address range held for a file mapping whose driver has not answered
+    /// yet. It has no pages behind it, so touching it is a fault.
+    Reserved,
 }
 
 pub struct UnmappedRegion {
@@ -164,6 +167,7 @@ impl<const U: u32> MappedMemory<U> {
                 MemoryBacking::FreeMemory => "Free",
                 MemoryBacking::IsaDma => "DMA",
                 MemoryBacking::FileBacked { .. } => "File",
+                MemoryBacking::Reserved => "Reserved",
             };
             crate::kprint!("    {:#010X}..{:#010X} ({})\n", start, end, backing);
         }
@@ -283,6 +287,7 @@ impl<const U: u32> MappedMemory<U> {
                         }
                         MemoryBacking::FreeMemory => UnmappedRegionKind::FreeMemory,
                         MemoryBacking::IsaDma => UnmappedRegionKind::FreeMemory,
+                        MemoryBacking::Reserved => UnmappedRegionKind::FreeMemory,
                         MemoryBacking::FileBacked {
                             driver_id,
                             mapping_token,

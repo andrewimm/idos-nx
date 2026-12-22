@@ -95,6 +95,7 @@ pub fn page_on_demand(address: VirtualAddress) -> Option<PhysicalAddress> {
         MemoryBacking::Direct(_paddr) => {
             panic!("Shoudn't need to page Direct on demand, it's paged at map time");
         }
+        MemoryBacking::Reserved => return None,
         MemoryBacking::FreeMemory => {
             // Free memory regions can be allocated on demand as needed, so we
             // allocate a single page for the requested address

@@ -20,6 +20,7 @@ use idos_api::io::error::IoError;
 use idos_api::io::handle::dup_handle;
 use idos_api::io::{Handle, Message};
 use idos_api::syscall::io::{create_file_handle, create_message_queue_handle, create_pipe_handles};
+use idos_api::syscall::memory::{map_memory, unmap_memory, MMAP_SHARED};
 use idos_api::syscall::syscall;
 use idos_api::syscall::time::get_monotonic_ms;
 use idos_sdk::exec::{self, Either};
@@ -76,6 +77,8 @@ async fn run(report: &mut Report) {
     report.check("close of duplicate handle", close_duplicate().await);
     report.check("pipe", pipe().await);
     report.check("message source keeps events", message_source().await);
+    report.check("map file", map_file().await);
+    report.check("map of missing file", map_missing_file().await);
 }
 
 async fn sleep_order() -> bool {
@@ -119,6 +122,27 @@ async fn file_read() -> bool {
     let (result, buffer) = exec::read(handle, vec![0u8; 4], 0).await;
     let closed = exec::close(handle).await;
     result == Ok(4) && buffer == [0x7f, b'E', b'L', b'F'] && closed.is_ok()
+}
+
+async fn map_file() -> bool {
+    let Ok(address) = exec::map_file(None, 0x1000, TEST_FILE, 0, MMAP_SHARED).await else {
+        return false;
+    };
+    let mapped = unsafe { core::slice::from_raw_parts(address as *const u8, 4) };
+    let matches = mapped == [0x7f, b'E', b'L', b'F'];
+    matches && unmap_memory(address, 0x1000).is_ok()
+}
+
+/// A failed mapping has to give its address back, or mapping there again
+/// would be moved somewhere else.
+async fn map_missing_file() -> bool {
+    const ADDRESS: u32 = 0x4000_0000;
+    let failed = exec::map_file(Some(ADDRESS), 0x1000, "C:\\NOSUCH.BIN", 0, 0)
+        .await
+        .is_err();
+    let reused = map_memory(Some(ADDRESS), 0x1000, None);
+    let _ = unmap_memory(ADDRESS, 0x1000);
+    failed && reused == Ok(ADDRESS)
 }
 
 async fn two_ops_one_handle() -> bool {

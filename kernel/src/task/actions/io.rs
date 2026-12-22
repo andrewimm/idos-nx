@@ -138,7 +138,11 @@ pub fn share_sync(handle: Handle, transfer_to: TaskID) -> IoResult {
 pub fn io_sync(handle: Handle, op_code: u32, arg0: u32, arg1: u32, arg2: u32) -> IoResult {
     let async_op = AsyncOp::new(op_code, arg0, arg1, arg2);
     send_io_op(handle, &async_op, None).unwrap();
+    wait_for_op(&async_op)
+}
 
+/// Block the current task until an op has completed.
+pub fn wait_for_op(async_op: &AsyncOp) -> IoResult {
     while async_op.signal.load(Ordering::SeqCst) == 0 {
         futex_wait(VirtualAddress::new(async_op.signal_address()), 0, None);
     }

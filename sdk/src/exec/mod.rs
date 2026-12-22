@@ -40,7 +40,7 @@ use reactor::{Reactor, ReactorPark};
 
 pub use buf::{IoBuf, IoBufMut};
 pub use idos_async::{join, select, yield_now, Either, JoinHandle};
-pub use io::{close, open, raw_op, read, share, write, Op};
+pub use io::{close, map_file, open, raw_op, read, share, write, Op};
 pub use source::{irqs, messages, Irqs, Messages};
 pub use time::{sleep, Sleep};
 

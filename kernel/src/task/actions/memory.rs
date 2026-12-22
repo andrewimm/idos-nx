@@ -1,17 +1,21 @@
 use alloc::vec::Vec;
 use idos_api::io::driver::DriverMappingToken;
+use idos_api::io::error::{IoError, IoResult};
+use idos_api::io::AsyncOp;
+
+use super::io::wait_for_op;
+use crate::files::path::Path;
+use crate::io::handle::Handle;
+use crate::io::provider::UnmappedAsyncOp;
 
 use super::super::id::TaskID;
 use super::super::map::get_task;
 use super::super::memory::{MemMapError, MemoryBacking};
 use super::super::switching::get_current_id;
-use crate::io::async_io::AsyncOpID;
-use crate::io::driver::pending::send_async_request;
 use crate::io::filesystem::driver::DriverID;
 use crate::io::filesystem::driver_create_mapping;
 use crate::memory::address::{PhysicalAddress, VirtualAddress};
 use crate::memory::physical::{maybe_add_frame_reference, release_tracked_frame};
-use crate::memory::shared::share_buffer;
 use crate::task::memory::{untrack_file_backed_page, UnmappedRegionKind};
 use crate::task::paging::{
     current_pagedir_unmap, page_on_demand, ExternalPageDirectory, PermissionFlags,
@@ -195,6 +199,57 @@ impl DmaRange {
     }
 }
 
+/// What to do when a driver answers a request for a mapping token.
+pub struct PendingMapping {
+    /// Completed with success or failure once the request is settled
+    pub op: UnmappedAsyncOp,
+    /// The address range waiting on the token. Without one, the op's result
+    /// is the token itself.
+    pub region: Option<ReservedRegion>,
+}
+
+pub struct ReservedRegion {
+    pub task_id: TaskID,
+    pub address: VirtualAddress,
+    pub size: u32,
+    pub driver_id: DriverID,
+    pub offset_in_file: u32,
+    pub shared: bool,
+}
+
+/// Start mapping a file into the current task. The address is claimed and
+/// returned right away, but it is only usable once `op` completes
+/// successfully. If the op fails, the address is released again.
+pub fn submit_file_mapping(
+    vaddr: Option<VirtualAddress>,
+    size: u32,
+    path: &str,
+    offset_in_file: u32,
+    shared: bool,
+    op: &AsyncOp,
+    wake_set: Option<Handle>,
+) -> Result<VirtualAddress, MemMapError> {
+    let task_id = get_current_id();
+    let (driver_id, relative_path) =
+        crate::io::prepare_file_path(path).map_err(|_| MemMapError::FileUnavailable)?;
+    let address = map_memory(vaddr, size, MemoryBacking::Reserved)?;
+    let pending = PendingMapping {
+        op: UnmappedAsyncOp::from_op(op, [0; 3], wake_set.map(|handle| (task_id, handle))),
+        region: Some(ReservedRegion {
+            task_id,
+            address,
+            size,
+            driver_id,
+            offset_in_file,
+            shared,
+        }),
+    };
+    driver_create_mapping(driver_id, relative_path, pending);
+    Ok(address)
+}
+
+/// Map a file into the current task, blocking until the driver has answered.
+/// Only kernel tasks may wait like this.
 pub fn map_file(
     vaddr: Option<VirtualAddress>,
     size: u32,
@@ -202,59 +257,75 @@ pub fn map_file(
     offset_in_file: u32,
     shared: bool,
 ) -> Result<VirtualAddress, MemMapError> {
-    map_file_for_task(get_current_id(), vaddr, size, path, offset_in_file, shared)
+    let op = AsyncOp::new(0, 0, 0, 0);
+    let address = submit_file_mapping(vaddr, size, path, offset_in_file, shared, &op, None)?;
+    wait_for_op(&op).map_err(|_| MemMapError::DriverError)?;
+    Ok(address)
 }
 
-pub fn map_file_for_task(
-    task_id: TaskID,
-    vaddr: Option<VirtualAddress>,
-    size: u32,
-    path: &str,
-    offset_in_file: u32,
-    shared: bool,
-) -> Result<VirtualAddress, MemMapError> {
-    // Mapping a file requires an async IO request to initialize the mapping
-    // and get back a token. This requires the syscall to suspend the current
-    // task until IO is complete. We don't want to be holding any locks when
-    // we do that.
-    let task_lock = get_task(task_id).ok_or(MemMapError::NoTask)?;
+/// Ask a driver for a mapping token without mapping anything, blocking until
+/// it answers. Only kernel tasks may wait like this.
+pub fn request_mapping_token(driver_id: DriverID, path: Path) -> IoResult {
+    let op = AsyncOp::new(0, 0, 0, 0);
+    let pending = PendingMapping {
+        op: UnmappedAsyncOp::from_op(&op, [0; 3], None),
+        region: None,
+    };
+    driver_create_mapping(driver_id, path, pending);
+    wait_for_op(&op)
+}
 
-    let (driver_id, relative_path) =
-        crate::io::prepare_file_path(path).map_err(|_| MemMapError::FileUnavailable)?;
+/// Settle a mapping request with the driver's answer. This runs in whichever
+/// task delivers the answer, which for a userspace driver is the driver.
+pub fn finish_file_mapping(pending: PendingMapping, result: IoResult) {
+    let outcome = match pending.region {
+        Some(region) => match settle_reservation(region, result) {
+            Some(outcome) => outcome,
+            // The op lives in the memory of a task that no longer exists
+            None => return,
+        },
+        None => result,
+    };
+    pending.op.complete(match outcome {
+        Ok(value) => value,
+        Err(error) => Into::<u32>::into(error) | 0x8000_0000,
+    });
+}
 
-    let result = match driver_create_mapping(driver_id, relative_path) {
-        Some(immediate) => immediate,
-        None => {
-            // no immediate result, need to suspend task and wait for async io
-            task_lock.write().begin_file_mapping_request();
-            crate::task::actions::yield_coop();
-            // once awake, get token from task state and complete mapping
-            let mut task = task_lock.write();
-            let last_result = task.last_map_result.take();
-            let Some(result) = last_result else {
-                return Err(MemMapError::FileUnavailable);
+fn settle_reservation(reserved: ReservedRegion, result: IoResult) -> Option<IoResult> {
+    let task_lock = get_task(reserved.task_id)?;
+    let mut task = task_lock.write();
+    let still_reserved = matches!(
+        task.memory_mapping.get_mapping_containing_address(&reserved.address),
+        Some(region)
+            if region.address == reserved.address
+                && matches!(region.backed_by, MemoryBacking::Reserved)
+    );
+    if !still_reserved {
+        // The task unmapped the range before the driver answered
+        return Some(Err(IoError::OperationFailed));
+    }
+    match result {
+        Ok(token) => {
+            let region = task
+                .memory_mapping
+                .get_mut_mapping_containing_address(&reserved.address)?;
+            region.backed_by = MemoryBacking::FileBacked {
+                driver_id: reserved.driver_id,
+                mapping_token: DriverMappingToken::new(token),
+                offset_in_file: reserved.offset_in_file,
+                shared: reserved.shared,
             };
-            result
+            Some(Ok(1))
         }
-    };
-    let mapping_token = match result {
-        Ok(token) => DriverMappingToken::new(token),
-        Err(_) => return Err(MemMapError::DriverError),
-    };
-
-    let backing = MemoryBacking::FileBacked {
-        driver_id,
-        mapping_token,
-        offset_in_file,
-        shared,
-    };
-
-    let result = task_lock
-        .write()
-        .memory_mapping
-        .map_memory(vaddr, size, backing);
-
-    result
+        Err(error) => {
+            let rounded_size = (reserved.size + 0xfff) & 0xffff_f000;
+            let _ = task
+                .memory_mapping
+                .unmap_memory(reserved.address, rounded_size);
+            Some(Err(error))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -266,6 +337,51 @@ mod tests {
         let buffer = unsafe { core::slice::from_raw_parts(vaddr.as_ptr::<u8>(), 0x1000) };
         let start_slice = &buffer[0..9];
         assert_eq!(start_slice, b"PAGE DATA");
+    }
+
+    #[test_case]
+    fn test_mmap_file_claims_address_at_submit() {
+        use crate::task::switching::get_current_task;
+        use idos_api::io::AsyncOp;
+
+        let op = AsyncOp::new(0, 0, 0, 0);
+        let vaddr =
+            super::submit_file_mapping(None, 0x1000, "ATEST:\\CLAIMED", 0, true, &op, None)
+                .unwrap();
+        // Whether or not the driver has answered yet, the range is taken
+        let other = super::map_memory(Some(vaddr), 0x1000, super::MemoryBacking::FreeMemory)
+            .unwrap();
+        assert_ne!(other, vaddr);
+        super::unmap_memory(other, 0x1000).unwrap();
+
+        assert_eq!(super::wait_for_op(&op), Ok(1));
+        let task_lock = get_current_task();
+        let task = task_lock.read();
+        let region = task
+            .memory_mapping
+            .get_mapping_containing_address(&vaddr)
+            .unwrap();
+        assert!(matches!(
+            region.backed_by,
+            super::MemoryBacking::FileBacked { .. }
+        ));
+    }
+
+    #[test_case]
+    fn test_mmap_file_failure_releases_address() {
+        use crate::memory::address::VirtualAddress;
+        use crate::task::switching::get_current_task;
+
+        // The sync test filesystem doesn't support mappings
+        let vaddr = VirtualAddress::new(0x5000_0000);
+        let result = super::map_file(Some(vaddr), 0x1000, "TEST:\\MYFILE.TXT", 0, true);
+        assert!(result.is_err());
+        let task_lock = get_current_task();
+        assert!(task_lock
+            .read()
+            .memory_mapping
+            .get_mapping_containing_address(&vaddr)
+            .is_none());
     }
 
     #[test_case]

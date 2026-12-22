@@ -11,6 +11,8 @@ use idos_api::io::{
     ASYNC_OP_WRITE,
 };
 
+use idos_api::syscall::memory::submit_map_file;
+
 use super::buf::{IoBuf, IoBufMut};
 use super::reactor::OpSlot;
 use super::runtime;
@@ -91,4 +93,40 @@ pub async fn share(handle: Handle, transfer_to: u32) -> IoResult {
     unsafe { raw_op(handle, ASYNC_OP_SHARE, [transfer_to, 0, 0], ()) }
         .await
         .0
+}
+
+/// Map a file into this task's memory. Resolves to the address of the
+/// mapping once it is usable.
+pub async fn map_file(
+    virtual_address: Option<u32>,
+    size: u32,
+    path: &str,
+    file_offset: u32,
+    flags: u32,
+) -> Result<u32, IoError> {
+    let mut address = None;
+    let slot = runtime()
+        .reactor
+        .submit_with(AsyncOp::new(0, 0, 0, 0), |op, wake_set| {
+            address = submit_map_file(
+                virtual_address,
+                size,
+                path,
+                file_offset,
+                flags,
+                op,
+                Some(wake_set),
+            )
+            .ok();
+            address.is_some()
+        });
+    let (result, ()) = Op {
+        slot,
+        buffer: Some(()),
+    }
+    .await;
+    match address {
+        Some(address) => result.map(|_| address),
+        None => Err(IoError::InvalidArgument),
+    }
 }

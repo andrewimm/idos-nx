@@ -48,13 +48,25 @@ impl Reactor {
     }
 
     pub(crate) fn submit(&self, handle: Handle, op: AsyncOp) -> Rc<OpSlot> {
+        self.submit_with(op, |op, wake_set| {
+            append_io_op(handle, op, Some(wake_set)) & 0x8000_0000 == 0
+        })
+    }
+
+    /// Hand an op to the kernel through `send`, which says whether the kernel
+    /// accepted it and will report its completion to the wake set.
+    pub(crate) fn submit_with(
+        &self,
+        op: AsyncOp,
+        send: impl FnOnce(&AsyncOp, Handle) -> bool,
+    ) -> Rc<OpSlot> {
         let slot = Rc::new(OpSlot {
             op,
             done: Cell::new(false),
             waker: RefCell::new(None),
             kept: RefCell::new(None),
         });
-        let accepted = append_io_op(handle, &slot.op, Some(self.wake_set)) & 0x8000_0000 == 0;
+        let accepted = send(&slot.op, self.wake_set);
         if accepted {
             let address = &slot.op as *const AsyncOp as u32;
             self.pending.borrow_mut().insert(address, slot.clone());
@@ -129,6 +141,27 @@ impl Drop for Reactor {
     }
 }
 
+///          .-[o][o][o]-.
+///         /|  |  |  |  |\                 .-"""-.
+///        / |  |  |  |  | \              .'       '.
+///       /  |  |  |  |  |  \            /           \         .---.
+///      /|  |  |  |  |  |  |\          |  CORE LOOP  |       /|   |\
+///     / |  |  |  |  |  |  | \          \           /       / |   | \
+///    /  |  |  |  |  |  |  |  \          '.       .'       /  |   |  \
+///   /|  |  |  |  |  |  |  |  |\           '-. .-'        /|  |   |  |\
+/// _/_|__|__|__|__|__|__|__|__|_\____________'X'_________/_|__|___|__|_\_
+///
+///     ( ~ )   ( ~ )      .==========================.
+///      ) (     ) (       |  ~*~  REACTOR PARK  ~*~  |           |>
+///     _____   _____      |You must be async to ride!|          /|\
+///     \   /   \   /      '=||====================||='        / / \ \
+///     )   (   )   (        ||   o    \o/    o    ||        /__/___\__\
+///    /     \ /     \       ||  /|\    |    /|\   ||        |   | |   |
+///    |_____| |_____|       ||  / \   / \   / \   ||        |___| |___|
+/// ======================================================================
+/// Welcome to ReactorPark!
+/// Guests are asked not to block the line. If the queue is empty, please park
+/// until woken.
 pub(crate) struct ReactorPark<'a>(pub(crate) &'a Reactor);
 
 impl Park for ReactorPark<'_> {

@@ -1,4 +1,8 @@
+use core::sync::atomic::Ordering;
+
+use super::exec::futex_wait_u32;
 use super::syscall;
+use crate::io::{AsyncOp, Handle};
 
 /// Sentinel: no physical address, pages allocated on demand.
 const MMAP_FREE: u32 = 0xffff_ffff;
@@ -75,12 +79,17 @@ pub struct FileMapping {
     pub flags: u32,
 }
 
-pub fn map_file(
+/// Start mapping a file. The returned address is claimed right away, but it
+/// is only usable once `op` completes successfully. If the op fails, the
+/// address is released again.
+pub fn submit_map_file(
     virtual_address: Option<u32>,
     size: u32,
     path: &str,
     file_offset: u32,
     flags: u32,
+    op: &AsyncOp,
+    wake_set: Option<Handle>,
 ) -> Result<u32, ()> {
     let path_bytes = path.as_bytes();
     let mapping = FileMapping {
@@ -92,11 +101,36 @@ pub fn map_file(
         flags,
     };
 
-    let result = syscall(0x31, &mapping as *const FileMapping as u32, 0, 0);
+    let result = syscall(
+        0x31,
+        &mapping as *const FileMapping as u32,
+        op as *const AsyncOp as u32,
+        wake_set.map(|h| h.as_u32()).unwrap_or(0xffff_ffff),
+    );
 
     if result == 0xffff_ffff {
         Err(())
     } else {
         Ok(result)
+    }
+}
+
+/// Map a file, waiting until the mapping is usable.
+pub fn map_file(
+    virtual_address: Option<u32>,
+    size: u32,
+    path: &str,
+    file_offset: u32,
+    flags: u32,
+) -> Result<u32, ()> {
+    let op = AsyncOp::new(0, 0, 0, 0);
+    let address = submit_map_file(virtual_address, size, path, file_offset, flags, &op, None)?;
+    while !op.is_complete() {
+        futex_wait_u32(&op.signal, 0, None);
+    }
+    if op.return_value.load(Ordering::SeqCst) & 0x8000_0000 != 0 {
+        Err(())
+    } else {
+        Ok(address)
     }
 }
