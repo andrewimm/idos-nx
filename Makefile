@@ -21,6 +21,7 @@ sb16 := target/i386-idos/release/sb16
 netcat := target/i386-idos/release/netcat
 gopher := target/i386-idos/release/gopher
 tonegen := target/i386-idos/release/tonegen
+asynctest := target/i386-idos/release/asynctest
 httpd := target/i386-idos/release/httpd
 virtgpu := target/i386-idos/release/virtio-gpu
 
@@ -29,7 +30,8 @@ idos_build_flags := -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtin
 
 # Per-crate source tracking — shared libs that most crates depend on
 src_api := $(shell find api/src -name '*.rs') api/Cargo.toml
-src_sdk := $(shell find sdk/src -name '*.rs') sdk/Cargo.toml
+src_async := $(shell find async/src -name '*.rs') async/Cargo.toml
+src_sdk := $(shell find sdk/src -name '*.rs') sdk/Cargo.toml $(src_async)
 src_shared := $(src_api) $(src_sdk)
 
 src_kernel := $(shell find kernel/src -name '*.rs') kernel/Cargo.toml $(src_api)
@@ -43,6 +45,7 @@ src_colordemo := $(shell find components/programs/colordemo/src -name '*.rs') co
 src_diskchk := $(shell find components/programs/diskchk/src -name '*.rs') components/programs/diskchk/Cargo.toml $(src_shared)
 src_gfx := $(shell find components/programs/gfx/src -name '*.rs') components/programs/gfx/Cargo.toml $(src_shared)
 src_tonegen := $(shell find components/programs/tonegen/src -name '*.rs') components/programs/tonegen/Cargo.toml $(src_shared)
+src_asynctest := $(shell find components/programs/asynctest/src -name '*.rs') components/programs/asynctest/Cargo.toml $(src_shared)
 src_netcat := $(shell find components/programs/netcat/src -name '*.rs') components/programs/netcat/Cargo.toml $(src_shared)
 src_gopher := $(shell find components/programs/gopher/src -name '*.rs') components/programs/gopher/Cargo.toml $(src_shared)
 src_httpd := $(shell find components/programs/httpd/src -name '*.rs') components/programs/httpd/Cargo.toml $(src_shared)
@@ -94,13 +97,14 @@ $(diskimage):
 $(userdata): $(colordemo)
 	@mkdir -p $(shell dirname $@)
 	@mkdir -p userdata/disk
+	@rm -f $(userdata)
 	@mkfs.msdos -C $(userdata) 1440
 	@cd userdata && make
 	@mcopy -D o -i $(userdata) userdata/disk/*.* ::
 	@mcopy -D o -i $(userdata) userdata/static/*.* ::
 	@mcopy -D o -i $(userdata) $(colordemo) ::COLORS.ELF
 
-bootdisk: $(command) $(diskchk) $(doslayer) $(elfload) $(fatdrv) $(gfx) $(e1000) $(floppy) $(sb16) $(virtgpu) $(netcat) $(gopher) $(tonegen) $(httpd) $(diskimage) $(userdata) $(bootsector) $(bootbin) $(kernel)
+bootdisk: $(asynctest) $(command) $(diskchk) $(doslayer) $(elfload) $(fatdrv) $(gfx) $(e1000) $(floppy) $(sb16) $(virtgpu) $(netcat) $(gopher) $(tonegen) $(httpd) $(diskimage) $(userdata) $(bootsector) $(bootbin) $(kernel)
 	@dd if=$(bootsector) of=$(diskimage) bs=450 count=1 seek=62 skip=62 iflag=skip_bytes oflag=seek_bytes conv=notrunc
 	@mcopy -D o -i $(diskimage) $(bootbin) ::BOOT.BIN
 	@mcopy -D o -i $(diskimage) $(kernel) ::KERNEL.BIN
@@ -117,6 +121,7 @@ bootdisk: $(command) $(diskchk) $(doslayer) $(elfload) $(fatdrv) $(gfx) $(e1000)
 	@mcopy -D o -i $(diskimage) $(netcat) ::NETCAT.ELF
 	@mcopy -D o -i $(diskimage) $(gopher) ::GOPHER.ELF
 	@mcopy -D o -i $(diskimage) $(tonegen) ::TONEGEN.ELF
+	@mcopy -D o -i $(diskimage) $(asynctest) ::ASYNCTST.ELF
 	@mcopy -D o -i $(diskimage) $(httpd) ::HTTPD.ELF
 	@mcopy -D o -i $(diskimage) resources/ter-i14n.psf ::TERM14.PSF
 	@mcopy -D o -i $(diskimage) resources/DRIVERS.CFG ::DRIVERS.CFG
@@ -208,6 +213,10 @@ $(sb16): $(src_sb16)
 
 $(virtgpu): $(src_virtgpu)
 	@cd components/drivers/virtio-gpu && \
+	cargo build $(idos_build_flags)
+
+$(asynctest): $(src_asynctest)
+	@cd components/programs/asynctest && \
 	cargo build $(idos_build_flags)
 
 $(tonegen): $(src_tonegen)

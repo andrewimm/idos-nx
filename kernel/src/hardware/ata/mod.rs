@@ -3,8 +3,9 @@ use alloc::vec::Vec;
 use crate::hardware::pci::devices::PciDevice;
 use crate::log::TaggedLogger;
 use crate::task::actions::{
-    handle::{create_kernel_task, create_pipe_handles, transfer_handle},
+    handle::create_pipe_handles,
     io::{close_sync, read_sync, write_struct_sync, write_sync},
+    lifecycle::create_kernel_task_with_handles,
 };
 
 use super::pci::get_bus_devices;
@@ -66,9 +67,11 @@ pub fn install() {
         for i in 0..2 {
             let (args_read, args_write) = create_pipe_handles();
             let (response_read, response_write) = create_pipe_handles();
-            let (_, task) = create_kernel_task(driver::run_driver, Some("ATADEV"));
-            transfer_handle(args_read, task).unwrap();
-            transfer_handle(response_write, task).unwrap();
+            create_kernel_task_with_handles(
+                driver::run_driver,
+                Some("ATADEV"),
+                &[args_read, response_write],
+            );
 
             // send the args
             let driver_number: [u8; 1] = [installed_ata];

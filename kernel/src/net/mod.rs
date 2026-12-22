@@ -33,15 +33,19 @@ pub mod resident;
 pub mod socket;
 
 use crate::task::actions::{
-    handle::{create_kernel_task, create_pipe_handles, transfer_handle},
+    handle::create_pipe_handles,
     io::{close_sync, read_sync},
+    lifecycle::create_kernel_task_with_handles,
 };
 
 pub fn start_net_stack() {
     let (response_reader, response_writer) = create_pipe_handles();
 
-    let (_, driver_task) = create_kernel_task(resident::net_stack_resident, Some("NETR"));
-    transfer_handle(response_writer, driver_task).unwrap();
+    create_kernel_task_with_handles(
+        resident::net_stack_resident,
+        Some("NETR"),
+        &[response_writer],
+    );
     // wait for a response from the driver indicating initialization
     let _ = read_sync(response_reader, &mut [0u8], 0);
     let _ = close_sync(response_reader);

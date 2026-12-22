@@ -19,14 +19,17 @@ pub fn create_wake_set() -> Handle {
     Handle::new(syscall(0x15, 0, 0, 0))
 }
 
+/// Blocks until an op submitted with this wake set completes. Returns the
+/// address of that AsyncOp, or 0xffff_ffff on a timeout or a wake that is not
+/// tied to an op.
 pub fn block_on_wake_set(handle: Handle, timeout: Option<u32>) -> u32 {
     let timeout_value = timeout.unwrap_or(0xffff_ffff);
     syscall(0x16, handle.as_u32(), timeout_value, 0)
 }
 
-/// Blocks until at least one IO handle is ready on the wake set, then
-/// drains all ready handles into the provided buffer.
-/// Returns the number of handles written to the buffer.
+/// Blocks until at least one op submitted with this wake set has completed,
+/// then drains the addresses of all completed AsyncOps into the buffer.
+/// Returns the number of addresses written.
 pub fn drain_wake_set(handle: Handle, timeout: Option<u32>, buffer: &mut [u32]) -> u32 {
     let params = crate::io::WakeBatchParams {
         buffer_ptr: buffer.as_ptr() as u32,

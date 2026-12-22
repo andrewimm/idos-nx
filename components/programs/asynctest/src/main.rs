@@ -1,0 +1,203 @@
+//! Exercises idos_sdk::exec against the real kernel. Results go to the
+//! LOG:\ASYNCTST endpoint, one line per check, so they can be read from the
+//! serial log.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+extern crate idos_api;
+extern crate idos_sdk;
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use idos_api::io::error::IoError;
+use idos_api::io::handle::dup_handle;
+use idos_api::io::{Handle, Message};
+use idos_api::syscall::io::{create_file_handle, create_message_queue_handle, create_pipe_handles};
+use idos_api::syscall::syscall;
+use idos_api::syscall::time::get_monotonic_ms;
+use idos_sdk::exec::{self, Either};
+use idos_sdk::log::SysLogger;
+
+const TEST_FILE: &str = "C:\\COMMAND.ELF";
+
+struct Report {
+    logger: SysLogger,
+    passed: u32,
+    failed: u32,
+}
+
+impl Report {
+    fn check(&mut self, name: &str, ok: bool) {
+        if ok {
+            self.passed += 1;
+        } else {
+            self.failed += 1;
+        }
+        let verdict = if ok { "ok" } else { "FAILED" };
+        self.logger.log(&format!("{}: {}", name, verdict));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn main() {
+    let mut report = Report {
+        logger: SysLogger::new("ASYNCTST"),
+        passed: 0,
+        failed: 0,
+    };
+    exec::block_on(run(&mut report));
+    let summary = format!("done: {} passed, {} failed", report.passed, report.failed);
+    report.logger.log(&summary);
+    report.logger.flush();
+}
+
+async fn run(report: &mut Report) {
+    report.check("sleep order", sleep_order().await);
+    report.check("select timeout", select_timeout().await);
+    report.check("file read", file_read().await);
+    report.check("two ops on one handle", two_ops_one_handle().await);
+    report.check("dropped op", dropped_op().await);
+    report.check("refused op", refused_op().await);
+    report.check("close of duplicate handle", close_duplicate().await);
+    report.check("pipe", pipe().await);
+    report.check("message source keeps events", message_source().await);
+}
+
+async fn sleep_order() -> bool {
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let start = get_monotonic_ms();
+    let slow = exec::spawn({
+        let order = order.clone();
+        async move {
+            exec::sleep(80).await;
+            order.borrow_mut().push(80);
+        }
+    });
+    let fast = exec::spawn({
+        let order = order.clone();
+        async move {
+            exec::sleep(20).await;
+            order.borrow_mut().push(20);
+        }
+    });
+    exec::join(slow, fast).await;
+    let elapsed = get_monotonic_ms() - start;
+    *order.borrow() == [20, 80] && elapsed >= 80 && elapsed < 1000
+}
+
+async fn select_timeout() -> bool {
+    let start = get_monotonic_ms();
+    let first = exec::select(exec::sleep(20), exec::sleep(2000)).await;
+    first == Either::Left(()) && get_monotonic_ms() - start < 1000
+}
+
+async fn open_test_file() -> Option<Handle> {
+    let handle = create_file_handle();
+    let (result, _) = exec::open(handle, TEST_FILE, 0).await;
+    result.ok().map(|_| handle)
+}
+
+async fn file_read() -> bool {
+    let Some(handle) = open_test_file().await else {
+        return false;
+    };
+    let (result, buffer) = exec::read(handle, vec![0u8; 4], 0).await;
+    let closed = exec::close(handle).await;
+    result == Ok(4) && buffer == [0x7f, b'E', b'L', b'F'] && closed.is_ok()
+}
+
+async fn two_ops_one_handle() -> bool {
+    let Some(handle) = open_test_file().await else {
+        return false;
+    };
+    let ((first, head), (second, tail)) = exec::join(
+        exec::read(handle, vec![0u8; 4], 0),
+        exec::read(handle, vec![0u8; 3], 1),
+    )
+    .await;
+    let _ = exec::close(handle).await;
+    first == Ok(4) && head == [0x7f, b'E', b'L', b'F'] && second == Ok(3) && tail == *b"ELF"
+}
+
+async fn dropped_op() -> bool {
+    let Some(handle) = open_test_file().await else {
+        return false;
+    };
+    for _ in 0..8 {
+        drop(exec::read(handle, vec![0u8; 2048], 0));
+    }
+    // Allocate while the abandoned reads are still landing: if their buffers
+    // had been freed, these would overlap them.
+    let mut scratch = Vec::new();
+    for _ in 0..8 {
+        scratch.push(vec![0xa5u8; 2048]);
+    }
+    exec::sleep(200).await;
+    let intact = scratch.iter().all(|b| b.iter().all(|byte| *byte == 0xa5));
+    let (result, buffer) = exec::read(handle, vec![0u8; 4], 0).await;
+    let _ = exec::close(handle).await;
+    intact && result == Ok(4) && buffer == [0x7f, b'E', b'L', b'F']
+}
+
+async fn refused_op() -> bool {
+    let (result, _) = exec::read(Handle::new(9999), vec![0u8; 4], 0).await;
+    result == Err(IoError::FileHandleInvalid)
+}
+
+async fn close_duplicate() -> bool {
+    let Some(handle) = open_test_file().await else {
+        return false;
+    };
+    let Some(duplicate) = dup_handle(handle) else {
+        return false;
+    };
+    let closed = exec::close(duplicate).await;
+    let (result, _) = exec::read(handle, vec![0u8; 4], 0).await;
+    let _ = exec::close(handle).await;
+    closed.is_ok() && result == Ok(4)
+}
+
+fn send_to_self(message_type: u32) {
+    let own_id = syscall(0x03, 0, 0, 0);
+    let outgoing = Box::new(Message {
+        message_type,
+        unique_id: 0,
+        args: [0; 6],
+    });
+    syscall(0x11, own_id, &*outgoing as *const Message as u32, 0xffff_ffff);
+}
+
+async fn message_source() -> bool {
+    let mut messages = exec::messages(create_message_queue_handle());
+
+    let timed_out = exec::select(messages.next(), exec::sleep(20)).await == Either::Right(());
+    send_to_self(1);
+    send_to_self(2);
+    exec::sleep(20).await;
+    send_to_self(3);
+
+    let mut received = Vec::new();
+    for _ in 0..3 {
+        match exec::select(messages.next(), exec::sleep(500)).await {
+            Either::Left(Ok((_, message))) => received.push(message.message_type),
+            _ => return false,
+        }
+    }
+    timed_out && received == [1, 2, 3]
+}
+
+async fn pipe() -> bool {
+    let (reader, writer) = create_pipe_handles();
+    let pending = exec::spawn(exec::read(reader, vec![0u8; 5], 0));
+    exec::yield_now().await;
+    let (written, _) = exec::write(writer, &b"hello"[..], 0).await;
+    let (read, buffer) = pending.await;
+    written == Ok(5) && read == Ok(5) && buffer == *b"hello"
+}

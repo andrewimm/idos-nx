@@ -3,20 +3,36 @@ use alloc::string::String;
 
 use crate::cleanup::wake_cleanup_resident;
 use crate::io::async_io::IOType;
+use crate::io::handle::Handle;
 
 use super::super::id::TaskID;
 use super::yield_coop;
 
 pub fn create_kernel_task(task_body: fn() -> !, name: Option<&str>) -> TaskID {
+    create_kernel_task_with_handles(task_body, name, &[])
+}
+
+/// Create a kernel task that starts out owning `handles`, which are moved
+/// from the current task and become the new task's handles 0, 1, ... in
+/// order. The task cannot run until they are all in place.
+pub fn create_kernel_task_with_handles(
+    task_body: fn() -> !,
+    name: Option<&str>,
+    handles: &[Handle],
+) -> TaskID {
     let task_id = create_task();
     let task_state_lock = super::super::map::get_task(task_id).unwrap();
     {
         let mut task_state = task_state_lock.write();
         task_state.set_entry_point(task_body);
-        task_state.state = super::super::state::RunState::Running;
         task_state.filename = String::from(name.unwrap_or("KERNEL"));
     }
 
+    for handle in handles {
+        super::handle::transfer_handle(*handle, task_id).unwrap();
+    }
+
+    task_state_lock.write().state = super::super::state::RunState::Running;
     super::super::scheduling::reenqueue_task(task_id);
 
     task_id

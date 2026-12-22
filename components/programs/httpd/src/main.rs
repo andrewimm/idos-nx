@@ -42,7 +42,6 @@ pub extern "C" fn main() {
     let _ = write_sync(STDOUT, &msg[..n], 0);
 
     let wake_set = create_wake_set();
-    let listener_handle_val = listener.as_u32();
 
     // Connections table
     let mut connections: [Option<Connection>; MAX_CONNECTIONS] = Default::default();
@@ -66,7 +65,7 @@ pub extern "C" fn main() {
         for i in 0..count {
             let woken = ready[i];
 
-            if woken == listener_handle_val {
+            if woken == &accept_op as *const AsyncOp as u32 {
                 if !accept_op.is_complete() {
                     continue;
                 }
@@ -117,9 +116,10 @@ pub extern "C" fn main() {
                 );
                 append_io_op(listener, &accept_op, Some(wake_set));
             } else {
-                // A connection handle woke — find it and respond
+                // A connection's read completed — find it and respond
                 let slot_idx = connections.iter().position(|s| {
-                    s.as_ref().map_or(false, |c| c.handle.as_u32() == woken)
+                    s.as_ref()
+                        .map_or(false, |c| &c.read_op as *const AsyncOp as u32 == woken)
                 });
 
                 if let Some(idx) = slot_idx {

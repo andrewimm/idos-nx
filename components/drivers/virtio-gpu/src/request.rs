@@ -228,11 +228,6 @@ impl Request {
     }
 }
 
-pub struct PendingRequest {
-    pub request: Request,
-    pub signal: MappedSignal,
-}
-
 pub struct ActiveRequest {
     pub request: Request,
     pub signal: MappedSignal,

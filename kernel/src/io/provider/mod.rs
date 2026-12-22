@@ -36,12 +36,14 @@ pub mod task;
 /// Signal a wake set when an IO operation completes synchronously.
 /// This must be called from the task that owns the wake set.
 /// Since it's synchronous, you should be in the correct memory address space.
-pub fn signal_wake_set_sync(wake_set: Option<Handle>, io_handle: u32) {
+pub fn signal_wake_set_sync(wake_set: Option<Handle>, op: &AsyncOp) {
     if let Some(ws_handle) = wake_set {
-        let task_lock = get_current_task();
-        let task_guard = task_lock.read();
-        if let Some(ws) = task_guard.wake_sets.get(ws_handle) {
-            ws.wake(io_handle);
+        // The task lock must be released before waking: the futex list can
+        // still name this task from a wait that timed out, and waking it
+        // takes the task's write lock.
+        let found = get_current_task().read().wake_sets.get(ws_handle).cloned();
+        if let Some(ws) = found {
+            ws.wake(op as *const AsyncOp as u32);
         }
     }
 }
@@ -65,7 +67,6 @@ pub trait IOProvider {
         op: &AsyncOp,
         args: [u32; 3],
         wake_set: Option<Handle>,
-        io_handle: u32,
     ) -> AsyncOpID;
 
     fn get_op(&self, id: AsyncOpID) -> Option<UnmappedAsyncOp>;
@@ -171,7 +172,10 @@ pub struct UnmappedAsyncOp {
     pub return_value_address: PhysicalAddress,
     pub args: [u32; 3],
     pub wake_set: Option<(TaskID, Handle)>,
-    pub io_handle: u32,
+    /// Where the op lives in the submitting task's address space. Never
+    /// dereferenced after submission; it is what the wake set reports so the
+    /// task can tell which op completed.
+    pub op_address: u32,
 }
 
 impl UnmappedAsyncOp {
@@ -179,7 +183,6 @@ impl UnmappedAsyncOp {
         op: &AsyncOp,
         args: [u32; 3],
         wake_set: Option<(TaskID, Handle)>,
-        io_handle: u32,
     ) -> Self {
         let signal_vaddr = VirtualAddress::new(op.signal.as_ptr() as u32);
         let return_value_vaddr = VirtualAddress::new(op.return_value.as_ptr() as u32);
@@ -193,7 +196,7 @@ impl UnmappedAsyncOp {
             return_value_address: return_value_paddr,
             args,
             wake_set,
-            io_handle,
+            op_address: op as *const AsyncOp as u32,
         }
     }
 
@@ -224,7 +227,7 @@ impl UnmappedAsyncOp {
             let wake_set_found = get_task(task_id)
                 .and_then(|task_lock| task_lock.read().wake_sets.get(ws_handle).cloned());
             if let Some(wake_set) = wake_set_found {
-                wake_set.wake(self.io_handle);
+                wake_set.wake(self.op_address);
             }
         }
     }

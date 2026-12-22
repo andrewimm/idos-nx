@@ -15,19 +15,18 @@ use idos_api::{
     io::driver::DriverCommand,
     io::error::{IoError, IoResult},
     io::{
-        read_message_op,
         sync::{close_sync, read_sync, write_sync},
-        AsyncOp, Handle, Message, ASYNC_OP_READ,
+        Handle, Message,
     },
     syscall::pci::PciDeviceQuery,
     syscall::{
         io::{
-            append_io_op, block_on_wake_set, create_message_queue_handle, create_wake_set,
-            open_irq_handle, register_dev, register_network_device,
+            create_message_queue_handle, open_irq_handle, register_dev, register_network_device,
         },
         memory::map_memory,
     },
 };
+use idos_sdk::exec::{self, Either};
 use idos_sdk::log::SysLogger;
 
 struct EthernetDevice {
@@ -67,6 +66,21 @@ impl EthernetDevice {
                 Some(self.write(buffer_ptr, buffer_len))
             }
             _ => Some(Err(IoError::UnsupportedOperation)),
+        }
+    }
+
+    fn handle_interrupt(&mut self) {
+        if self.driver.get_interrupt_cause() == 0 {
+            return;
+        }
+        if self.driver.get_next_rx_buffer().is_none() {
+            return;
+        }
+        if let Some((buffer_ptr, buffer_len, unique_id)) = self.pending_read.take() {
+            match self.read(buffer_ptr, buffer_len) {
+                Some(response) => send_response(unique_id, response),
+                None => self.pending_read = Some((buffer_ptr, buffer_len, unique_id)),
+            }
         }
     }
 
@@ -135,7 +149,7 @@ pub extern "C" fn main() {
     let mac = controller.get_mac_address();
 
     let eth = EthernetDriver::new(controller);
-    let mut driver_impl = EthernetDevice::new(eth);
+    let mut device = EthernetDevice::new(eth);
 
     // Register as device driver
     register_dev("ETH");
@@ -143,54 +157,30 @@ pub extern "C" fn main() {
     // Register with network stack
     register_network_device("DEV:\\ETH", &mac);
 
-    // Open IRQ handle
     let interrupt_handle = open_irq_handle(irq);
     let messages_handle = create_message_queue_handle();
-    let wake_set = create_wake_set();
 
-    let mut incoming_message = Message::empty();
-    let mut interrupt_ready: [u8; 1] = [0; 1];
+    exec::block_on(async {
+        let mut interrupts = exec::irqs(interrupt_handle);
+        let mut requests = exec::messages(messages_handle);
 
-    let mut message_read = read_message_op(&mut incoming_message);
-    append_io_op(messages_handle, &message_read, Some(wake_set));
-    let mut interrupt_read = AsyncOp::new(ASYNC_OP_READ, interrupt_ready.as_mut_ptr() as u32, 1, 0);
-    append_io_op(interrupt_handle, &interrupt_read, Some(wake_set));
+        // Signal ready
+        let _ = write_sync(response_writer, &[0], 0);
+        let _ = close_sync(response_writer);
 
-    // Signal ready
-    let _ = write_sync(response_writer, &[0], 0);
-    let _ = close_sync(response_writer);
-
-    loop {
-        if interrupt_read.is_complete() {
-            let cause = driver_impl.driver.get_interrupt_cause();
-            if cause != 0 {
-                if driver_impl.driver.get_next_rx_buffer().is_some() {
-                    if let Some((buffer_ptr, buffer_len, unique_id)) =
-                        driver_impl.pending_read.take()
-                    {
-                        if let Some(response) = driver_impl.read(buffer_ptr, buffer_len) {
-                            send_response(unique_id, response);
-                        } else {
-                            driver_impl.pending_read = Some((buffer_ptr, buffer_len, unique_id));
-                        }
+        loop {
+            match exec::select(interrupts.next(), requests.next()).await {
+                Either::Left(Ok(_)) => {
+                    device.handle_interrupt();
+                    interrupts.ack();
+                }
+                Either::Right(Ok((_, message))) => {
+                    if let Some(response) = device.handle_request(message) {
+                        send_response(message.unique_id, response);
                     }
                 }
+                _ => return,
             }
-
-            let _ = write_sync(interrupt_handle, &[], 0);
-
-            interrupt_read = AsyncOp::new(ASYNC_OP_READ, interrupt_ready.as_mut_ptr() as u32, 1, 0);
-            append_io_op(interrupt_handle, &interrupt_read, Some(wake_set));
-        } else if message_read.is_complete() {
-            match driver_impl.handle_request(incoming_message) {
-                Some(response) => send_response(incoming_message.unique_id, response),
-                None => (),
-            }
-
-            message_read = read_message_op(&mut incoming_message);
-            append_io_op(messages_handle, &message_read, Some(wake_set));
-        } else {
-            block_on_wake_set(wake_set, None);
         }
-    }
+    });
 }

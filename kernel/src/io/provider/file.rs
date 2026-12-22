@@ -104,11 +104,10 @@ impl IOProvider for FileIOProvider {
         op: &AsyncOp,
         args: [u32; 3],
         wake_set: Option<Handle>,
-        io_handle: u32,
     ) -> AsyncOpID {
         let id = self.id_gen.next_id();
         let unmapped =
-            UnmappedAsyncOp::from_op(op, args, wake_set.map(|handle| (get_current_id(), handle)), io_handle);
+            UnmappedAsyncOp::from_op(op, args, wake_set.map(|handle| (get_current_id(), handle)));
         self.pending_ops.write().insert(id, unmapped);
 
         match self.run_op(provider_index, id) {
@@ -121,7 +120,7 @@ impl IOProvider for FileIOProvider {
                 let return_value = self.transform_result(op.op_code, result);
                 op.return_value.store(return_value, Ordering::SeqCst);
                 op.signal.store(1, Ordering::SeqCst);
-                super::signal_wake_set_sync(wake_set, io_handle);
+                super::signal_wake_set_sync(wake_set, op);
             }
             None => (),
         }

@@ -18,10 +18,10 @@ use crate::memory::address::{PhysicalAddress, VirtualAddress};
 use crate::memory::shared::release_buffer;
 use crate::net::resident::register_network_device;
 use crate::task::actions::handle::{
-    create_pipe_handles, open_interrupt_handle, open_message_queue, transfer_handle,
+    create_pipe_handles, open_interrupt_handle, open_message_queue,
 };
 use crate::task::actions::io::{close_sync, driver_io_complete, read_sync, send_io_op, write_sync};
-use crate::task::actions::lifecycle::create_kernel_task;
+use crate::task::actions::lifecycle::create_kernel_task_with_handles;
 use crate::task::actions::memory::map_memory;
 use crate::task::actions::sync::{block_on_wake_set, create_wake_set};
 use crate::task::memory::MemoryBacking;
@@ -228,9 +228,11 @@ pub fn install_driver() {
     let (args_reader, args_writer) = create_pipe_handles();
     let (response_reader, response_writer) = create_pipe_handles();
 
-    let driver_task = create_kernel_task(run_driver, Some("ETHDEV"));
-    transfer_handle(args_reader, driver_task);
-    transfer_handle(response_writer, driver_task);
+    let driver_task = create_kernel_task_with_handles(
+        run_driver,
+        Some("ETHDEV"),
+        &[args_reader, response_writer],
+    );
 
     // send the PCI identifier to the driver
     let _ = write_sync(args_writer, bus_addr, 0);

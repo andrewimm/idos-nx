@@ -1,21 +1,22 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
 extern crate idos_api;
 extern crate idos_sdk;
+
+use alloc::vec;
 
 use core::fmt::Write;
 
 use idos_api::{
     io::{
         sync::{read_sync, write_sync, open_sync},
-        Handle, AsyncOp, ASYNC_OP_READ,
+        Handle,
     },
-    syscall::{
-        io::{append_io_op, block_on_wake_set, create_wake_set},
-        net::{create_tcp_handle, create_udp_handle},
-    },
+    syscall::net::{create_tcp_handle, create_udp_handle},
 };
+use idos_sdk::exec::{self, Either};
 
 const STDIN: Handle = Handle::new(0);
 const STDOUT: Handle = Handle::new(1);
@@ -250,46 +251,29 @@ fn parse_ipv4(s: &[u8]) -> Option<[u8; 4]> {
     Some(octets)
 }
 
-/// Relay data between stdin and the socket, using a wake set to multiplex.
+/// Relay data between stdin and the socket until either side closes.
 fn relay_bidirectional(stdout: Handle, socket: Handle) {
-    let stdin = STDIN;
+    exec::block_on(async {
+        let closed_by = exec::select(pump(STDIN, socket), pump(socket, stdout)).await;
+        if let Either::Right(()) = closed_by {
+            let _ = exec::write(stdout, "Connection closed\n", 0).await;
+        }
+    });
+}
 
-    let wake_set = create_wake_set();
-
-    let mut stdin_buf = [0u8; 512];
-    let mut net_buf = [0u8; 512];
-
-    let mut stdin_read = AsyncOp::new(ASYNC_OP_READ, stdin_buf.as_mut_ptr() as u32, stdin_buf.len() as u32, 0);
-    append_io_op(stdin, &stdin_read, Some(wake_set));
-
-    let mut net_read = AsyncOp::new(ASYNC_OP_READ, net_buf.as_mut_ptr() as u32, net_buf.len() as u32, 0);
-    append_io_op(socket, &net_read, Some(wake_set));
-
+async fn pump(from: Handle, to: Handle) {
+    let mut buffer = vec![0u8; 512];
     loop {
-        block_on_wake_set(wake_set, None);
-
-        if stdin_read.is_complete() {
-            let ret = stdin_read.return_value.load(core::sync::atomic::Ordering::SeqCst);
-            if ret & 0x80000000 != 0 || ret == 0 {
-                break;
-            }
-            let _ = write_sync(socket, &stdin_buf[..ret as usize], 0);
-
-            stdin_read = AsyncOp::new(ASYNC_OP_READ, stdin_buf.as_mut_ptr() as u32, stdin_buf.len() as u32, 0);
-            append_io_op(stdin, &stdin_read, Some(wake_set));
-        }
-
-        if net_read.is_complete() {
-            let ret = net_read.return_value.load(core::sync::atomic::Ordering::SeqCst);
-            if ret & 0x80000000 != 0 || ret == 0 {
-                let _ = write_sync(stdout, b"Connection closed\n", 0);
-                break;
-            }
-            let _ = write_sync(stdout, &net_buf[..ret as usize], 0);
-
-            net_read = AsyncOp::new(ASYNC_OP_READ, net_buf.as_mut_ptr() as u32, net_buf.len() as u32, 0);
-            append_io_op(socket, &net_read, Some(wake_set));
-        }
+        let (result, filled) = exec::read(from, buffer, 0).await;
+        buffer = filled;
+        let len = match result {
+            Ok(len) if len > 0 => len as usize,
+            _ => return,
+        };
+        buffer.truncate(len);
+        let (_, sent) = exec::write(to, buffer, 0).await;
+        buffer = sent;
+        buffer.resize(512, 0);
     }
 }
 

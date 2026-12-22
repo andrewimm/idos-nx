@@ -31,25 +31,25 @@ pub fn futex_wait(address: VirtualAddress, value: u32, timeout: Option<u32>) {
 }
 
 fn futex_wait_inner(address: VirtualAddress, value: u32, timeout: Option<u32>) {
-    let current_value = unsafe {
-        let atomic = AtomicU32::from_ptr(address.as_ptr_mut::<u32>());
-        atomic.load(Ordering::SeqCst)
-    };
-    if current_value != value {
-        return;
-    }
     let paddr = match get_current_physical_address(address) {
         Some(addr) => addr,
         None => return,
     };
     let current_task_id = get_current_id();
 
-    // Hold the watch list lock across both the insertion and the state
-    // change to Blocked. This prevents a concurrent futex_wake_inner()
-    // from seeing the task in the list before it is fully blocked,
-    // which would cause a lost wakeup.
+    // Hold the watch list lock across the value check, the insertion and
+    // the state change to Blocked. A waker changes the value and then takes
+    // this lock, so checking any earlier lets another core complete its
+    // wake before this task is on the list, and the wakeup is lost.
     {
         let mut watch_list = FUTEX_WATCH_LIST.write();
+        let current_value = unsafe {
+            let atomic = AtomicU32::from_ptr(address.as_ptr_mut::<u32>());
+            atomic.load(Ordering::SeqCst)
+        };
+        if current_value != value {
+            return;
+        }
         match watch_list.get_mut(&paddr) {
             Some(set) => set.push_back(current_task_id),
             None => {
@@ -83,14 +83,18 @@ pub fn futex_wake_inner(paddr: PhysicalAddress, count: u32) {
         Some(set) => {
             let mut to_wake = count;
             while to_wake > 0 && !set.is_empty() {
-                if let Some(wake_id) = set.pop_front() {
-                    if let Some(task) = get_task(wake_id) {
-                        if task.write().futex_wake() {
-                            crate::task::scheduling::reenqueue_task(wake_id);
-                        }
-                    }
+                // Entries left behind by waits that timed out, or by tasks
+                // that have exited, don't use up a wake.
+                let Some(wake_id) = set.pop_front() else {
+                    break;
+                };
+                let Some(task) = get_task(wake_id) else {
+                    continue;
+                };
+                if task.write().futex_wake() {
+                    crate::task::scheduling::reenqueue_task(wake_id);
+                    to_wake -= 1;
                 }
-                to_wake -= 1;
             }
             // remove the set entirely if it's now empty
             set.is_empty()

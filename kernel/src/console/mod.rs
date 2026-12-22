@@ -16,7 +16,7 @@ use crate::task::actions::handle::{
 use crate::task::actions::io::{
     close_sync, driver_io_complete, open_sync, read_sync, send_io_op, share_sync, write_sync,
 };
-use crate::task::actions::lifecycle::{create_kernel_task, terminate};
+use crate::task::actions::lifecycle::{create_kernel_task_with_handles, terminate};
 use crate::task::actions::memory::map_memory;
 use crate::task::actions::sync::{block_on_wake_set, create_wake_set};
 use crate::task::id::TaskID;
@@ -515,8 +515,7 @@ fn run_manager<const DEPTH: ColorDepth>(
 
 pub fn init_console() {
     let (response_reader, response_writer) = create_pipe_handles();
-    let driver_task = create_kernel_task(manager_task, Some("CONMAN"));
-    transfer_handle(response_writer, driver_task);
+    create_kernel_task_with_handles(manager_task, Some("CONMAN"), &[response_writer]);
 
     let _ = read_sync(response_reader, &mut [0u8], 0);
     let _ = close_sync(response_reader);

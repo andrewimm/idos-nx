@@ -92,11 +92,13 @@ impl Pipe {
     /// so that the caller can immediately resolve the file operation
     /// associated with this read.
     pub fn read(&self, buffer: &mut [u8], read_mode: ReadMode) -> Option<usize> {
+        // Taken before any pipe state is read: a write on another core must
+        // see either none or all of a blocking read's registration.
+        let pipe_buffer = self.pipe_buffer.write();
         let write_head = self.write_head.load(Ordering::SeqCst);
         let mut write_tail = self.write_tail.load(Ordering::SeqCst);
         let available_data = write_head - write_tail;
         let mut written = 0;
-        let pipe_buffer = self.pipe_buffer.read();
         loop {
             // if the buffer has been filled, complete the request immediately
             if written == buffer.len() {
@@ -151,11 +153,11 @@ impl Pipe {
     ///   as a result of this write. If a read did finish, it will contain the
     ///   info necessary for the Pipe driver to complete the original read op
     pub fn write(&self, buffer: &[u8]) -> (usize, Option<(usize, AsyncIOCallback)>) {
+        let mut pipe_buffer = self.pipe_buffer.write();
         let mut write_head = self.write_head.load(Ordering::SeqCst);
         let write_tail = self.write_tail.load(Ordering::SeqCst);
         let mut read_progress = self.read_progress.load(Ordering::SeqCst);
         let read_len = self.read_len.load(Ordering::SeqCst);
-        let mut pipe_buffer = self.pipe_buffer.write();
         let mut written = 0;
 
         let callback = if read_len > 0 {

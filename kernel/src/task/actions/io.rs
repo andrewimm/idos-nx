@@ -42,6 +42,8 @@ pub fn send_io_op(handle: Handle, op: &AsyncOp, wake_set: Option<Handle>) -> Res
 
             op.return_value.store(1, Ordering::SeqCst);
             op.signal.store(1, Ordering::SeqCst);
+            drop(task);
+            crate::io::provider::signal_wake_set_sync(wake_set, op);
             return Ok(());
         }
         // if this is the only handle, it needs to be closed on driver success.
@@ -76,7 +78,7 @@ pub fn send_io_op(handle: Handle, op: &AsyncOp, wake_set: Option<Handle>) -> Res
         (io_instance, io.io_type.clone())
     };
 
-    io_type.op_request(io_instance, op, args, wake_set, *handle as u32);
+    io_type.op_request(io_instance, op, args, wake_set);
 
     Ok(())
 }
