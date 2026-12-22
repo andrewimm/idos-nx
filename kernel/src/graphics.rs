@@ -54,7 +54,7 @@ pub fn register_graphics_driver(path: &str) -> bool {
         return false;
     }
     let (_, gfx_task) = create_task();
-    let _ = exec_program(gfx_task, path);
+    let _ = exec_program(gfx_task, path, idos_api::syscall::exec::Loader::Elf);
 
     maybe_register_graphics_driver(gfx_task)
 }

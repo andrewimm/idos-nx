@@ -262,13 +262,20 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
         }
         0x06 => {
             // load executable
-            let task_id = TaskID::new(registers.ebx);
-            let path_ptr = registers.ecx as *const u8;
-            let path_len = registers.edx as usize;
+            use idos_api::syscall::exec::{ExecRequest, Loader};
+            let request = unsafe { &*(registers.ebx as *const ExecRequest) };
             let path = unsafe {
-                core::str::from_utf8_unchecked(core::slice::from_raw_parts(path_ptr, path_len))
+                core::str::from_utf8_unchecked(core::slice::from_raw_parts(
+                    request.path_ptr as *const u8,
+                    request.path_len as usize,
+                ))
             };
-            match crate::exec::exec_program(task_id, path) {
+            let result = Loader::from_u32(request.loader)
+                .ok_or(crate::exec::ExecError::UnsupportedFormat)
+                .and_then(|loader| {
+                    crate::exec::exec_program(TaskID::new(request.task_id), path, loader)
+                });
+            match result {
                 Ok(_) => registers.eax = 1,
                 Err(_) => registers.eax = 0xffff_ffff,
             }

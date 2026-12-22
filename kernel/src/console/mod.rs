@@ -536,7 +536,11 @@ fn spawn_command_for_console(console_index: usize) {
 
     crate::task::actions::lifecycle::add_args(task_id, ["C:\\COMMAND.ELF", dev_path.as_str()]);
 
-    let _ = crate::exec::exec_program(task_id, "C:\\COMMAND.ELF");
+    let _ = crate::exec::exec_program(
+        task_id,
+        "C:\\COMMAND.ELF",
+        idos_api::syscall::exec::Loader::Elf,
+    );
 }
 
 fn start_command(console_index: usize) -> Handle {
@@ -554,7 +558,11 @@ fn start_command(console_index: usize) -> Handle {
     let _ = share_sync(stdin, task_id);
     let _ = share_sync(stdout, task_id);
 
-    let _ = crate::exec::exec_program(task_id, "C:\\COMMAND.ELF");
+    let _ = crate::exec::exec_program(
+        task_id,
+        "C:\\COMMAND.ELF",
+        idos_api::syscall::exec::Loader::Elf,
+    );
 
     task_handle
 }

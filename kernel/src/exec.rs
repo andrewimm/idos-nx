@@ -3,13 +3,15 @@
 //! for parsing the actual executable and mapping its segments via syscalls.
 //!
 //! The kernel's role is minimal:
-//! 1. Detect the executable format (ELF, COM, etc.)
-//! 2. Map the appropriate loader binary into the target task
-//! 3. Set up a "load info" page with the executable path and arguments
-//! 4. Set up a stack and initial registers, then mark the task as runnable
+//! 1. Map the loader the caller asked for into the target task
+//! 2. Set up a "load info" page with the executable path and arguments
+//! 3. Set up a stack and initial registers, then mark the task as runnable
+//!
+//! Starting a program never reads the disk. The caller says which loader the
+//! file needs, and the loaders are parsed once at boot by `warm_loader_cache`.
 
 use alloc::{string::String, vec::Vec};
-use idos_api::io::driver::DriverMappingToken;
+use idos_api::{io::driver::DriverMappingToken, syscall::exec::Loader};
 use spin::rwlock::RwLock;
 
 use crate::{
@@ -25,7 +27,7 @@ use crate::{
     task::{
         actions::{
             handle::create_file_handle,
-            io::{close_sync, open_sync, read_struct_sync},
+            io::{close_sync, open_sync, read_struct_sync, read_sync},
             memory::map_memory_for_task,
         },
         id::TaskID,
@@ -83,7 +85,7 @@ const LOGGER: TaggedLogger = TaggedLogger::new("EXEC", 33);
 const ELF_MAGIC: [u8; 4] = [0x7f, 0x45, 0x4c, 0x46];
 
 /// Whether we booted from floppy (A:\) instead of hard disk (C:\).
-/// Set once during init, read by exec_program to find loader binaries.
+/// Set once during init, read to find the loader binaries.
 static FLOPPY_BOOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub fn set_floppy_boot(val: bool) {
@@ -111,6 +113,13 @@ fn dos_loader_path() -> &'static str {
         "A:\\DOSLAYER.ELF"
     } else {
         "C:\\DOSLAYER.ELF"
+    }
+}
+
+fn loader_path(loader: Loader) -> &'static str {
+    match loader {
+        Loader::Elf => elf_loader_path(),
+        Loader::Dos => dos_loader_path(),
     }
 }
 
@@ -192,11 +201,11 @@ const LOAD_INFO_DATA_START: usize = 0x100;
 
 // === Public API ===
 
-/// Set up a task to execute the program at `path`. This maps a userspace loader
-/// into the task, writes a load info page, sets up a stack, and marks the task
-/// as runnable. The loader will take over from there.
-pub fn exec_program(task_id: TaskID, path: &str) -> Result<(), ExecError> {
-    // 0. Verify the target task is in the expected state
+/// Set up a task to execute the program at `path` with the given loader.
+/// This maps the loader into the task, writes a load info page, sets up a
+/// stack, and marks the task as runnable. The loader will take over from
+/// there.
+pub fn exec_program(task_id: TaskID, path: &str, loader: Loader) -> Result<(), ExecError> {
     {
         let task_lock = get_task(task_id).ok_or(ExecError::InternalError)?;
         let task = task_lock.read();
@@ -209,41 +218,16 @@ pub fn exec_program(task_id: TaskID, path: &str) -> Result<(), ExecError> {
         }
     }
 
-    // 1. Detect executable format by reading magic bytes
-    let exec_handle = create_file_handle();
-    let _ = open_sync(exec_handle, path, 0).map_err(|_| ExecError::FileNotFound)?;
+    let loader_path = loader_path(loader);
 
-    let mut magic: [u8; 4] = [0; 4];
-    let _ = crate::task::actions::io::read_sync(exec_handle, &mut magic, 0)
-        .map_err(|_| ExecError::FileNotFound)?;
-    let _ = close_sync(exec_handle);
-
-    // 2. Pick the loader based on format
-    let is_mz = magic[..2] == [b'M', b'Z'] || magic[..2] == [b'Z', b'M'];
-    let loader_path = if magic == ELF_MAGIC {
-        elf_loader_path()
-    } else if is_mz || path.to_ascii_uppercase().ends_with(".COM") {
-        dos_loader_path()
-    } else {
-        LOGGER.log(format_args!("Unsupported executable format: {:?}", magic));
-        return Err(ExecError::UnsupportedFormat);
-    };
-
-    LOGGER.log(format_args!(
-        "exec {:?}: format detected, using loader \"{}\"",
-        task_id, loader_path
-    ));
-
-    // 3. Map the loader into the target task
     let (entry_point, _loader_base) = map_loader_for_task(task_id, loader_path)?;
 
-    // 4. Set up stack (before load info, so auto-allocated pages land below it)
+    // Set up the stack before load info, so auto-allocated pages land below it
     setup_stack(task_id)?;
 
-    // 5. Set up the load info page
     let load_info_addr = setup_load_info_page(task_id, path)?;
 
-    // 6. Set registers and mark runnable
+    // Set registers and mark runnable
     {
         let task_lock = get_task(task_id).ok_or(ExecError::InternalError)?;
         let mut task = task_lock.write();
@@ -288,24 +272,46 @@ fn map_loader_for_task(
     task_id: TaskID,
     loader_path: &'static str,
 ) -> Result<(u32, VirtualAddress), ExecError> {
-    // Check cache first
     let cache = LOADER_CACHE.read();
-    if let Some(cached) = cache.iter().find(|c| c.path == loader_path) {
-        let base = map_cached_loader(task_id, cached)?;
-        let entry = base.as_u32() + cached.entry_point_offset;
-        return Ok((entry, base));
-    }
-    drop(cache);
-
-    // Cold path: parse the loader ELF and cache it
-    let cached = parse_and_cache_loader(loader_path)?;
-
-    let base = map_cached_loader(task_id, &cached)?;
+    let Some(cached) = cache.iter().find(|c| c.path == loader_path) else {
+        LOGGER.log(format_args!("Loader \"{}\" is not in the cache", loader_path));
+        return Err(ExecError::LoaderNotFound);
+    };
+    let base = map_cached_loader(task_id, cached)?;
     let entry = base.as_u32() + cached.entry_point_offset;
-
-    LOADER_CACHE.write().push(cached);
-
     Ok((entry, base))
+}
+
+/// Parse every loader binary and keep the result, so that starting a program
+/// never has to read one from disk. Blocks on file IO; call it once the boot
+/// drive is mounted.
+pub fn warm_loader_cache() {
+    for loader in [Loader::Elf, Loader::Dos] {
+        let path = loader_path(loader);
+        if LOADER_CACHE.read().iter().any(|c| c.path == path) {
+            continue;
+        }
+        match parse_and_cache_loader(path) {
+            Ok(cached) => LOADER_CACHE.write().push(cached),
+            Err(error) => LOGGER.log(format_args!(
+                "Loader \"{}\" is unavailable: {:?}",
+                path, error
+            )),
+        }
+    }
+}
+
+/// Start a program whose format isn't known ahead of time. Blocks on file IO
+/// to read the start of the file, so it is only for kernel tasks.
+pub fn exec_program_detect(task_id: TaskID, path: &str) -> Result<(), ExecError> {
+    let handle = create_file_handle();
+    let _ = open_sync(handle, path, 0).map_err(|_| ExecError::FileNotFound)?;
+    let mut header = [0u8; Loader::HEADER_LEN];
+    let read = read_sync(handle, &mut header, 0);
+    let _ = close_sync(handle);
+    let length = (read.map_err(|_| ExecError::FileNotFound)? as usize).min(header.len());
+    let loader = Loader::detect(&header[..length], path).ok_or(ExecError::UnsupportedFormat)?;
+    exec_program(task_id, path, loader)
 }
 
 /// Use cached loader metadata to map segments into the target task. Returns
@@ -339,8 +345,7 @@ fn map_cached_loader(task_id: TaskID, cached: &CachedLoader) -> Result<VirtualAd
     Ok(base)
 }
 
-/// Parse the loader's ELF headers and create a driver mapping. This is the
-/// cold path — only runs once per loader binary.
+/// Parse the loader's ELF headers and create a driver mapping.
 fn parse_and_cache_loader(loader_path: &'static str) -> Result<CachedLoader, ExecError> {
     LOGGER.log(format_args!("Parsing loader: {}", loader_path));
 
@@ -698,4 +703,17 @@ pub fn exec_flat_binary(
     ));
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use idos_api::syscall::exec::Loader;
+
+    #[test_case]
+    fn exec_fails_without_cached_loader() {
+        // The test kernel never runs INIT, so no loader has been parsed
+        let (_, task_id) = crate::task::actions::handle::create_task();
+        let result = super::exec_program(task_id, "TEST:\\ANYTHING", Loader::Elf);
+        assert!(matches!(result, Err(super::ExecError::LoaderNotFound)));
+    }
 }

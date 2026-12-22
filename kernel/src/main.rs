@@ -125,6 +125,8 @@ fn init_system() -> ! {
     logger.log("Mounting C:\\ ...\n");
     io::filesystem::fatfs::mount_fat_fs_single("C", "ATA1");
 
+    exec::warm_loader_cache();
+
     // Read config file now that filesystems are available
     let config_path = if floppy_boot {
         "A:\\DRIVERS.CFG"
@@ -159,7 +161,7 @@ fn init_system() -> ! {
 
         let (_, child_task) = task::actions::handle::create_task();
         task::actions::lifecycle::add_args(child_task, [path.as_str()]);
-        exec::exec_program(child_task, path.as_str()).unwrap();
+        exec::exec_program_detect(child_task, path.as_str()).unwrap();
     } else {
         let con = task::actions::handle::create_file_handle();
         task::actions::io::open_sync(con, "DEV:\\CON1", 0).unwrap();
@@ -177,6 +179,7 @@ fn init_system() -> ! {
 
 fn execute_directive(logger: &mut log::BufferedLogger, directive: &config::Directive) {
     use config::Directive;
+    use idos_api::syscall::exec::Loader;
     match directive {
         Directive::Driver(name) => {
             match name.as_str() {
@@ -215,7 +218,7 @@ fn execute_directive(logger: &mut log::BufferedLogger, directive: &config::Direc
             let irq_str = alloc::format!("{}", irq);
             add_args(driver_task, [path.as_str(), irq_str.as_str()]);
 
-            crate::exec::exec_program(driver_task, path.as_str()).unwrap();
+            crate::exec::exec_program(driver_task, path.as_str(), Loader::Elf).unwrap();
 
             // Wait for ready signal
             let _ = read_sync(response_reader, &mut [0u8], 0);
@@ -273,7 +276,7 @@ fn execute_directive(logger: &mut log::BufferedLogger, directive: &config::Direc
             transfer_handle(args_reader, driver_task);
             transfer_handle(response_writer, driver_task);
 
-            crate::exec::exec_program(driver_task, path.as_str()).unwrap();
+            crate::exec::exec_program(driver_task, path.as_str(), Loader::Elf).unwrap();
 
             // Send PciDeviceQuery to the driver
             let query_bytes = unsafe {
