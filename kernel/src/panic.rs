@@ -6,6 +6,9 @@ fn panic(info: &PanicInfo) -> ! {
     crate::kprint!("Kernel Panic in {:?} ", id);
     print_name(id);
     crate::kprint!("\n  {}\n", info);
+    #[cfg(test)]
+    crate::hardware::qemu::debug_exit(1);
+    #[cfg(not(test))]
     loop {}
 }
 

@@ -4,6 +4,12 @@ bootsector := build/mbr.bin
 floppy_bootsector := build/floppy_mbr.bin
 bootbin := build/boot.bin
 kernel := build/kernel.bin
+test_kernel := build/testkernel.bin
+test_diskimage := build/testdisk.img
+test_log := build/test.log
+test_exit := build/test.exit
+# Seconds before a test run that hasn't exited is treated as hung
+test_timeout := 180
 
 colordemo := target/i386-idos/release/colordemo
 command := target/i386-idos/release/command
@@ -65,10 +71,17 @@ qemu_flags := -m 64M -drive format=raw,file=$(diskimage) -serial stdio \
 
 qemu_env := SDL_VIDEO_DRIVER=x11 SDL_RENDER_SCALE_QUALITY=linear
 
+test_qemu_flags := -m 64M -drive format=raw,file=$(test_diskimage) -serial stdio \
+	-fda $(userdata) -device floppy,unit=1,drive= \
+	-device isa-debug-exit,iobase=0xf4,iosize=4 \
+	-audiodev none,id=snd0 -device sb16,audiodev=snd0,irq=5 \
+	-display none \
+	-smp cpus=2,cores=2
+
 installdisk := build/install.img
 installhd := build/install_hd.img
 
-.PHONY: all clean run rungpu runlogs libc install
+.PHONY: all clean run rungpu runlogs libc install test testkernel
 
 all: bootdisk
 
@@ -148,14 +161,44 @@ $(kernel): $(src_kernel)
 	cargo build $(kernel_build_flags)
 	@cp target/i386-kernel/release/idos_kernel $(kernel)
 
-testkernel:
-	@mkdir -p build
+$(test_kernel): $(src_kernel)
+	@mkdir -p $(shell dirname $@)
 	@cd kernel && \
-	cargo test --no-run $(kernel_build_flags) &>../testkernel.log
-	TEST_EXEC=$(shell grep -Po "Executable unittests src/main.rs \(\K[^\)]+" testkernel.log); \
-	cp $$TEST_EXEC $(kernel)
+	cargo test --no-run $(kernel_build_flags) >../testkernel.log 2>&1 || \
+	{ cat ../testkernel.log; exit 1; }
+	@cp "$$(grep -Po 'Executable unittests src/main.rs \(\K[^\)]+' testkernel.log)" $(test_kernel)
 
-test: testkernel run
+testkernel: $(test_kernel)
+
+# Shows one line per test, and everything from a kernel panic onwards. The
+# full serial output goes to $(test_log).
+test_progress := awk ' \
+	/^TEST / { printf "%s ... ", $$2; fflush(); next } \
+	/^PASS / { print "ok"; next } \
+	/^Running [0-9]+ tests/ || /^All tests passed/ { print; next } \
+	/Kernel Panic/ { panicked = 1; print "" } \
+	panicked { print }'
+
+# Runs the kernel test suite without a window. The test kernel exits QEMU
+# through the debug-exit device, which turns exit code N into (N << 1) | 1,
+# so 1 is a pass.
+test: bootdisk $(test_kernel)
+	@cp $(diskimage) $(test_diskimage)
+	@mcopy -D o -i $(test_diskimage) $(test_kernel) ::KERNEL.BIN
+	@{ timeout $(test_timeout) qemu-system-i386 $(test_qemu_flags) </dev/null 2>/dev/null; \
+		echo $$? > $(test_exit); } | tee $(test_log) | $(test_progress); \
+	EXIT_CODE=$$(cat $(test_exit)); \
+	if [ $$EXIT_CODE -eq 1 ]; then \
+		exit 0; \
+	fi; \
+	echo; \
+	if [ $$EXIT_CODE -eq 124 ]; then \
+		echo "Tests did not finish within $(test_timeout) seconds"; \
+	else \
+		echo "Tests failed (QEMU exit code $$EXIT_CODE)"; \
+	fi; \
+	echo "Full log: $(test_log)"; \
+	exit 1
 
 $(command): $(src_command)
 	@cd components/programs/command && \

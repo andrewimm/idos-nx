@@ -336,13 +336,31 @@ fn run_tests() -> ! {
     loop {}
 }
 
+/// Lets the runner name each test. A test function is its own unique type,
+/// and the name of that type is the function's full path.
 #[cfg(test)]
-fn test_runner(tests: &[&dyn Fn()]) -> ! {
+pub trait Testable {
+    fn run(&self);
+}
+
+#[cfg(test)]
+impl<T: Fn()> Testable for T {
+    fn run(&self) {
+        let name = core::any::type_name::<T>();
+        let name = name.strip_prefix("idos_kernel::").unwrap_or(name);
+        // Each on a line of its own, so `make test` can pick them out of
+        // the rest of the serial log
+        kprint!("TEST {}\n", name);
+        self();
+        kprint!("PASS {}\n", name);
+    }
+}
+
+#[cfg(test)]
+fn test_runner(tests: &[&dyn Testable]) -> ! {
     kprint!("Running {} tests\n", tests.len());
     for test in tests {
-        kprint!("... ");
-        test();
-        kprint!("[ok]\n");
+        test.run();
     }
     kprint!("All tests passed!\n");
     kprint!("Exiting in 5 seconds\n");
