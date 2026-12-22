@@ -446,52 +446,67 @@ fn hex_digit(ch: u8) -> Option<u8> {
 }
 
 fn is_drive(name: &[u8]) -> bool {
-    for i in 0..(name.len() - 1) {
-        if name[i] < b'A' {
-            return false;
-        }
-        if name[i] > b'Z' && name[i] < b'a' {
-            return false;
-        }
-        if name[i] > b'z' {
-            return false;
-        }
+    match name.split_last() {
+        Some((b':', drive)) => !drive.is_empty() && drive.iter().all(u8::is_ascii_alphabetic),
+        _ => false,
     }
-    if name[name.len() - 1] != b':' {
+}
+
+fn drive_exists(drive: &str) -> bool {
+    let handle = create_file_handle();
+    if open_sync(handle, "SYS:\\DRIVES", 0).is_err() {
         return false;
     }
-    true
+    let buffer = get_io_buffer();
+    let length = read_sync(handle, buffer, 0).unwrap_or(0) as usize;
+    let _ = close_sync(handle);
+    buffer[..length]
+        .split(|&byte| byte == b'\n')
+        .any(|name| name.eq_ignore_ascii_case(drive.as_bytes()))
+}
+
+fn is_directory(path: &str) -> bool {
+    let handle = create_file_handle();
+    if open_sync(handle, path.trim_end_matches('\\'), 0).is_err() {
+        return false;
+    }
+    let mut file_status = FileStatus::new();
+    let result = io_sync(
+        handle,
+        FILE_OP_STAT,
+        &mut file_status as *mut FileStatus as u32,
+        core::mem::size_of::<FileStatus>() as u32,
+        0,
+    );
+    let _ = close_sync(handle);
+    result.is_ok() && file_status.file_type & 2 != 0
 }
 
 fn cd(env: &mut Environment, args: &Vec<String>) {
-    let change_to = args.get(0).cloned();
-    match change_to {
-        Some(ref arg) => {
-            if arg.starts_with("\\") {
-                // absolute path
-            } else if is_drive(arg.as_bytes()) {
-                // drive switch
-                env.reset_drive(arg.as_bytes());
-            } else {
-                // relative path
-                let mut split_iter = arg.split("\\");
-                loop {
-                    match split_iter.next() {
-                        Some(chunk) => match chunk {
-                            "." => (),
-                            ".." => env.popd(),
-                            dir => env.pushd(dir.as_bytes()),
-                        },
-                        None => break,
-                    }
-                }
-            }
-        }
-        None => {
-            // no argument, change to root
-            env.pop_to_root();
-        }
+    let Some(arg) = args.get(0) else {
+        env.pop_to_root();
+        return;
+    };
+    let target = if is_drive(arg.as_bytes()) {
+        let mut root = arg.clone();
+        root.push('\\');
+        root
+    } else {
+        env.full_file_path(arg)
+    };
+
+    let drive = &target[..target.find(':').unwrap_or(0)];
+    if !drive_exists(drive) {
+        env.write(b"Invalid drive specification\n");
+        return;
     }
+    // Only the drive is checked for a root, so that switching to a drive
+    // with no media in it doesn't touch the device.
+    if !target.ends_with(":\\") && !is_directory(&target) {
+        env.write(b"Invalid directory\n");
+        return;
+    }
+    env.set_cwd(target.as_bytes());
 }
 
 struct DirEntry {

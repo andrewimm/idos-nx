@@ -80,10 +80,24 @@ impl Environment {
         }
     }
 
-    pub fn reset_drive(&mut self, drive: &[u8]) {
-        self.cwd[..drive.len()].copy_from_slice(drive);
-        self.cwd[drive.len()] = b'\\';
-        self.cwd_length = drive.len() + 1;
+    pub fn set_cwd(&mut self, path: &[u8]) {
+        let separator = if path.ends_with(b"\\") { 0 } else { 1 };
+        let length = path.len() + separator;
+        if length > self.cwd.len() {
+            return;
+        }
+        self.cwd[..path.len()].copy_from_slice(path);
+        self.cwd[..path.len()].make_ascii_uppercase();
+        self.cwd[length - 1] = b'\\';
+        self.cwd_length = length;
+    }
+
+    fn drive_root(&self) -> &str {
+        let cwd = self.cwd_string();
+        match cwd.find('\\') {
+            Some(separator) => &cwd[..separator + 1],
+            None => cwd,
+        }
     }
 
     pub fn set_prompt(&mut self, fmt: &[u8]) {
@@ -147,20 +161,21 @@ impl Environment {
         w
     }
 
+    /// Resolves a path against the current directory. Accepts paths with a
+    /// drive (A:\\HELLO.TXT), from the root of the current drive (\\HELLO.TXT),
+    /// or relative to the current directory.
     pub fn full_file_path(&self, file: &String) -> String {
-        // If the path is absolute (e.g. A:\HELLO.TXT or DISK:\FILE), return as-is
-        let bytes = file.as_bytes();
-        if let Some(colon_pos) = bytes.iter().position(|&b| b == b':') {
-            if colon_pos > 0
-                && bytes[..colon_pos].iter().all(|b| b.is_ascii_alphabetic())
-                && bytes.get(colon_pos + 1) == Some(&b'\\')
-            {
-                return String::from(file.as_str());
+        let (mut full_path, relative) = match drive_prefix_length(file) {
+            Some(length) => {
+                let mut root = String::from(&file[..length]);
+                root.make_ascii_uppercase();
+                (root, &file[length..])
             }
-        }
+            None if file.starts_with('\\') => (String::from(self.drive_root()), &file[1..]),
+            None => (String::from(self.cwd_string()), file.as_str()),
+        };
 
-        let mut full_path = String::from(self.cwd_string());
-        let mut split_iter = file.split('\\').peekable();
+        let mut split_iter = relative.split('\\').peekable();
         loop {
             match split_iter.next() {
                 Some(chunk) => match chunk {
@@ -200,5 +215,17 @@ impl Environment {
             }
             Err(_) => {}
         }
+    }
+}
+
+/// Length of a leading "DRIVE:\\", if the path starts with one.
+fn drive_prefix_length(path: &str) -> Option<usize> {
+    let colon = path.find(':')?;
+    let drive = &path.as_bytes()[..colon];
+    let named = !drive.is_empty() && drive.iter().all(u8::is_ascii_alphabetic);
+    if named && path.as_bytes().get(colon + 1) == Some(&b'\\') {
+        Some(colon + 2)
+    } else {
+        None
     }
 }
