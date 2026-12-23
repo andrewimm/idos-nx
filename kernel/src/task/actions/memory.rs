@@ -385,6 +385,26 @@ mod tests {
     }
 
     #[test_case]
+    fn test_mmap_file_failed_page_in_terminates_task() {
+        use crate::task::actions::io::read_sync;
+
+        fn child_body() -> ! {
+            let vaddr = crate::task::actions::memory::map_file(
+                None, 0x1000, "ATEST:\\BADPAGE", 0, true,
+            ).unwrap();
+            let _ = unsafe { core::ptr::read_volatile(vaddr.as_ptr::<u8>()) };
+            panic!("Read a page that the driver failed to provide");
+        }
+
+        let (handle, _) = crate::task::actions::handle::create_kernel_task(
+            child_body,
+            Some("CHILD"),
+        );
+        // Completes when the child exits
+        read_sync(handle, &mut [], 0).unwrap();
+    }
+
+    #[test_case]
     fn test_mmap_file_invalid_path() {
         let result = super::map_file(None, 0x1000, "NONEXISTENT:\\FILE", 0, true);
         assert!(result.is_err());

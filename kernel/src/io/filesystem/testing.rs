@@ -197,8 +197,11 @@ pub mod async_fs {
             frame_paddr: u32,
         ) -> IoResult {
             let tokens = self.mapping_tokens.read();
-            if !tokens.values().any(|t| *t == *map_token) {
+            let Some((path, _)) = tokens.iter().find(|(_, token)| **token == *map_token) else {
                 return Err(IoError::InvalidArgument);
+            };
+            if path.ends_with("BADPAGE") {
+                return Err(IoError::OperationFailed);
             }
 
             let frame_page = UnmappedPage::map(PhysicalAddress::new(frame_paddr));

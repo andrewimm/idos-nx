@@ -11,7 +11,10 @@ use crate::{
     },
     task::{
         actions::memory::{finish_file_mapping, PendingMapping},
-        actions::send_message, id::TaskID, map::get_task, scheduling::reenqueue_task,
+        actions::send_message,
+        id::TaskID,
+        map::get_task,
+        paging::{finish_page_in, PendingPageIn},
         switching::get_current_id,
     },
 };
@@ -34,9 +37,15 @@ struct IncomingRequest {
     // the actual action data:
     /// The action to encode and send to the driver
     pub action: DriverIoAction,
-    /// Set for a request for a mapping token, which is settled through this
-    /// and not through an IO handle
-    pub mapping: Option<PendingMapping>,
+    pub settle: Settle,
+}
+
+/// Where the driver's answer to a request goes
+enum Settle {
+    /// To the op on the IO handle named by the request
+    IoOp,
+    Mapping(PendingMapping),
+    PageIn(PendingPageIn),
 }
 
 static PENDING_REQUESTS: Mutex<BTreeMap<u32, IncomingRequest>> = Mutex::new(BTreeMap::new());
@@ -49,18 +58,26 @@ pub fn send_async_request(driver_id: TaskID, io_callback: AsyncIOCallback, actio
         source_io: io_callback.1,
         source_op: io_callback.2,
         action,
-        mapping: None,
+        settle: Settle::IoOp,
     });
 }
 
 pub fn send_mapping_request(driver_id: TaskID, action: DriverIoAction, pending: PendingMapping) {
+    send_settled_request(driver_id, action, Settle::Mapping(pending));
+}
+
+pub fn send_page_in_request(driver_id: TaskID, action: DriverIoAction, pending: PendingPageIn) {
+    send_settled_request(driver_id, action, Settle::PageIn(pending));
+}
+
+fn send_settled_request(driver_id: TaskID, action: DriverIoAction, settle: Settle) {
     send_request(IncomingRequest {
         driver_id,
         source_task: get_current_id(),
         source_io: 0,
         source_op: AsyncOpID::new(0),
         action,
-        mapping: Some(pending),
+        settle,
     });
 }
 
@@ -82,27 +99,18 @@ pub fn request_complete(request_id: u32, return_value: IoResult) {
         // TODO: shouldn't be a panic, should be an error
         panic!("Can't respond to a request for a different driver");
     }
-    if let Some(pending) = request.mapping {
-        finish_file_mapping(pending, return_value);
+    match request.settle {
+        Settle::Mapping(pending) => return finish_file_mapping(pending, return_value),
+        Settle::PageIn(pending) => return finish_page_in(pending, return_value),
+        Settle::IoOp => (),
+    }
+    // Nothing waits on the answer to removing a mapping
+    if let DriverIoAction::RemoveFileMapping { .. } = request.action {
         return;
     }
     let Some(task_lock) = get_task(request.source_task) else {
         return;
     };
-
-    // file mapping operations don't have per-op completions
-    match request.action {
-        DriverIoAction::CreateFileMapping { .. }
-        | DriverIoAction::RemoveFileMapping { .. }
-        | DriverIoAction::PageInFileMapping { .. } => {
-            let was_blocked = task_lock.write().resolve_file_mapping_request(return_value);
-            if was_blocked {
-                reenqueue_task(request.source_task);
-            }
-            return;
-        }
-        _ => (),
-    }
 
     let io_entry = task_lock.read().async_io_complete(request.source_io);
     let Some(entry) = io_entry else {

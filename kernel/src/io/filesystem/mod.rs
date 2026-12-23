@@ -25,14 +25,15 @@ use crate::task::actions::memory::{
     finish_file_mapping, map_memory, unmap_memory, PendingMapping,
 };
 use crate::task::id::TaskID;
-use crate::task::switching::get_current_id;
+use crate::task::paging::PendingPageIn;
+use crate::task::switching::{get_current_id, get_current_task};
 
 use self::devfs::DevFileSystem;
 use self::driver::{AsyncIOCallback, DriverID, DriverType, InstalledDriver};
 
 use super::async_io::AsyncOpID;
 use super::driver::comms::DriverIoAction;
-use super::driver::pending::{send_async_request, send_mapping_request};
+use super::driver::pending::{send_async_request, send_mapping_request, send_page_in_request};
 
 static INSTALLED_DRIVERS: RwLock<BTreeMap<u32, (String, DriverType)>> =
     RwLock::new(BTreeMap::new());
@@ -550,24 +551,29 @@ pub fn driver_create_mapping(id: DriverID, path: Path, pending: PendingMapping) 
     }
 }
 
+/// Ask a driver to fill a frame with part of a mapped file. A kernel driver
+/// answers here. For a userspace driver this returns None with the current
+/// task marked as blocked, and the answer goes to `finish_page_in`.
 pub fn driver_page_in_file(
     id: DriverID,
     token: DriverMappingToken,
     offset_in_file: u32,
-    frame_paddr: PhysicalAddress,
+    pending: PendingPageIn,
 ) -> Option<IoResult> {
     with_driver(id, |driver| match driver {
-        DriverType::KernelFilesystem(d) | DriverType::KernelDevice(d) => {
-            d.page_in_mapping(token, offset_in_file, frame_paddr.as_u32())
-        }
+        DriverType::KernelFilesystem(d) | DriverType::KernelDevice(d) => d
+            .page_in_mapping(token, offset_in_file, pending.frame.as_u32())
+            .or(Some(Err(IoError::OperationFailed))),
         DriverType::TaskDevice(task_id, _) | DriverType::TaskFilesystem(task_id) => {
             let action = DriverIoAction::PageInFileMapping {
                 mapping_token: *token,
                 offset_in_file,
-                frame_paddr,
+                frame_paddr: pending.frame,
             };
-            let io_callback: AsyncIOCallback = (get_current_id(), 0, AsyncOpID::new(0));
-            send_async_request(*task_id, io_callback, action);
+            // Blocking first means the answer can't arrive before there is
+            // a task to wake
+            get_current_task().write().begin_page_in();
+            send_page_in_request(*task_id, action, pending);
             None
         }
     })

@@ -1,10 +1,12 @@
-use idos_api::io::error::IoError;
+use idos_api::io::driver::DriverMappingToken;
+use idos_api::io::error::IoResult;
 use spin::Mutex;
 
 use super::id::TaskID;
 use super::map::get_task;
 use super::memory::{get_file_backed_page, track_file_backed_page, MemMappedRegion, MemoryBacking};
-use super::switching::get_current_task;
+use super::switching::{get_current_id, get_current_task};
+use crate::io::filesystem::driver::DriverID;
 use crate::io::filesystem::driver_page_in_file;
 use crate::memory::address::{PhysicalAddress, VirtualAddress};
 use crate::memory::physical::allocated_frame::AllocatedFrame;
@@ -139,31 +141,32 @@ pub fn page_on_demand(address: VirtualAddress) -> Option<PhysicalAddress> {
             let allocated_frame =
                 allocate_frame_with_tracking().expect("Failed to allocate memory");
             let frame_paddr = allocated_frame.peek_address();
-            let result =
-                match driver_page_in_file(*driver_id, *mapping_token, total_offset, frame_paddr) {
-                    Some(immediate) => immediate,
-                    None => {
-                        task_lock.write().begin_file_mapping_request();
-                        crate::task::actions::yield_coop();
-                        let last_result = task_lock.write().last_map_result.take();
-                        if let Some(result) = last_result {
-                            result
-                        } else {
-                            Err(IoError::OperationFailed)
-                        }
-                    }
-                };
-
-            match result {
-                Ok(_) => {
+            let page = address.prev_page_barrier();
+            let pending = PendingPageIn {
+                task_id: get_current_id(),
+                page,
+                frame: frame_paddr,
+                flags,
+                shared_page: shared.then(|| (*driver_id, *mapping_token, total_offset)),
+            };
+            match driver_page_in_file(*driver_id, *mapping_token, total_offset, pending) {
+                Some(Ok(_)) => {
                     if *shared {
                         track_file_backed_page(*driver_id, *mapping_token, total_offset, frame_paddr);
                     }
-                    current_pagedir_map(allocated_frame, address.prev_page_barrier(), flags)
+                    current_pagedir_map(allocated_frame, page, flags)
                 }
-                Err(_) => {
+                Some(Err(_)) => {
                     let _ = release_tracked_frame(allocated_frame);
                     return None;
+                }
+                None => {
+                    // The frame belongs to the request now. This task stays
+                    // blocked until finish_page_in has mapped the page, or
+                    // has terminated the task because the page-in failed.
+                    let _ = allocated_frame.to_physical_address();
+                    crate::task::actions::yield_coop();
+                    return maybe_get_current_physical_address(address);
                 }
             }
         }
@@ -197,6 +200,86 @@ pub fn create_page_directory() -> PhysicalAddress {
         new_dir.get_mut(0x3ff).set_address(addr);
     }
     addr
+}
+
+/// A page of a mapped file that a userspace driver has been asked to read in.
+pub struct PendingPageIn {
+    /// The task waiting for the page, which is blocked until it arrives
+    pub task_id: TaskID,
+    pub page: VirtualAddress,
+    /// The frame the driver is filling
+    pub frame: PhysicalAddress,
+    pub flags: PermissionFlags,
+    /// Identifies the page in the shared-page tracker, for a shared mapping
+    pub shared_page: Option<(DriverID, DriverMappingToken, u32)>,
+}
+
+/// Deliver a driver's answer to a page-in request: map the page into the
+/// waiting task and wake it. This runs in the driver's task. Writing to the
+/// other task's page table is safe because a blocked task is on no CPU.
+pub fn finish_page_in(pending: PendingPageIn, result: IoResult) {
+    let mut unused_frame = None;
+    let mut wake = false;
+    let mut failed = false;
+    match get_task(pending.task_id) {
+        Some(task_lock) => {
+            let mut task = task_lock.write();
+            if task.is_terminated() {
+                unused_frame = Some(pending.frame);
+            } else if result.is_ok() {
+                let frame = match pending.shared_page {
+                    Some((driver_id, mapping_token, offset)) => {
+                        match get_file_backed_page(driver_id, mapping_token, offset) {
+                            // Another task read the same page in first
+                            Some(tracked) => {
+                                maybe_add_frame_reference(tracked);
+                                unused_frame = Some(pending.frame);
+                                tracked
+                            }
+                            None => {
+                                track_file_backed_page(
+                                    driver_id,
+                                    mapping_token,
+                                    offset,
+                                    pending.frame,
+                                );
+                                pending.frame
+                            }
+                        }
+                    }
+                    None => pending.frame,
+                };
+                ExternalPageDirectory::at(task.page_directory).map(
+                    pending.page,
+                    frame,
+                    pending.flags,
+                );
+                wake = task.finish_page_in();
+            } else {
+                unused_frame = Some(pending.frame);
+                failed = true;
+            }
+        }
+        None => unused_frame = Some(pending.frame),
+    }
+
+    // Logging and termination wait until the task's lock is released; see
+    // unmap_memory_for_task.
+    if let Some(frame) = unused_frame {
+        let _ = release_tracked_frame(AllocatedFrame::new(frame));
+    }
+    if failed {
+        // Waking the task would only make it fault and ask again
+        crate::kprint!(
+            "SEGFAULT: {:?} could not read in the page at {:?}\n",
+            pending.task_id,
+            pending.page
+        );
+        crate::task::actions::lifecycle::terminate_task(pending.task_id, 0);
+    }
+    if wake {
+        super::scheduling::reenqueue_task(pending.task_id);
+    }
 }
 
 /// Map a physical frame to the specified virtual address, in the current page

@@ -107,9 +107,6 @@ pub struct Task {
     /// Stores the actual active async IO objects
     pub async_io_table: AsyncIOTable,
 
-    /// Stores the last received result from a file mapping request
-    pub last_map_result: Option<IoResult>,
-
     /// Storage for the task's registers when it enters VM86 mode
     pub vm86_registers: Option<FullSavedRegisters>,
     /// IRQ bitmask for virtual interrupt delivery in VM86 mode
@@ -148,7 +145,6 @@ impl Task {
             args: ExecArgs::new(),
             open_handles: HandleTable::new(),
             async_io_table: AsyncIOTable::new(),
-            last_map_result: None,
             vm86_registers: None,
             vm86_irq_mask: 0,
             vm86_pending_irqs: 0,
@@ -335,17 +331,16 @@ impl Task {
         }
     }
 
-    pub fn begin_file_mapping_request(&mut self) {
+    /// Stop running until a page this task needs has been read in. This is
+    /// called before the request is sent to the driver, so that the answer
+    /// cannot arrive before there is something to wake.
+    pub fn begin_page_in(&mut self) {
         if let RunState::Running = self.state {
-            if self.last_map_result.is_some() {
-                return; // result already arrived, don't block
-            }
             self.state = RunState::Blocked(None, BlockType::FileMapping);
         }
     }
 
-    pub fn resolve_file_mapping_request(&mut self, result: IoResult) -> bool {
-        self.last_map_result = Some(result);
+    pub fn finish_page_in(&mut self) -> bool {
         if let RunState::Blocked(_, BlockType::FileMapping) = self.state {
             self.state = RunState::Running;
             true
