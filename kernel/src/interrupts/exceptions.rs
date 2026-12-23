@@ -4,7 +4,7 @@ use idos_api::compat::VMRegisters;
 
 use crate::memory::address::VirtualAddress;
 use crate::task::actions::lifecycle::{exception, terminate};
-use crate::task::paging::page_on_demand;
+use crate::task::paging::{page_on_demand, page_on_demand_in_kernel};
 use crate::task::switching::get_current_id;
 
 use super::stack::StackFrame;
@@ -155,7 +155,12 @@ pub extern "x86-interrupt" fn page_fault(stack_frame: StackFrame, error: u32) {
             // Page was not present
             // Let the current task determine how to handle the missing page
             let vaddr = VirtualAddress::new(address);
-            if !page_on_demand(vaddr).is_none() {
+            let paged = if eip >= 0xc0000000 {
+                page_on_demand_in_kernel(vaddr)
+            } else {
+                page_on_demand(vaddr)
+            };
+            if paged.is_some() {
                 // Return back to the failed memory access
                 return;
             }

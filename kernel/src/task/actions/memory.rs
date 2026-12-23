@@ -18,7 +18,7 @@ use crate::memory::address::{PhysicalAddress, VirtualAddress};
 use crate::memory::physical::{maybe_add_frame_reference, release_tracked_frame};
 use crate::task::memory::{untrack_file_backed_page, UnmappedRegionKind};
 use crate::task::paging::{
-    current_pagedir_unmap, page_on_demand, ExternalPageDirectory, PermissionFlags,
+    current_pagedir_unmap, page_on_demand_in_kernel, ExternalPageDirectory, PermissionFlags,
 };
 
 pub fn map_memory(
@@ -189,7 +189,7 @@ impl DmaRange {
         let vaddr_start = map_memory(None, size, MemoryBacking::IsaDma)?;
         // Paging a DMA-backed region ensures that the backing frames are
         // physically contiguous
-        let paddr_start = page_on_demand(vaddr_start).ok_or(MemMapError::MappingFailed)?;
+        let paddr_start = page_on_demand_in_kernel(vaddr_start).ok_or(MemMapError::MappingFailed)?;
 
         Ok(Self {
             vaddr_start,

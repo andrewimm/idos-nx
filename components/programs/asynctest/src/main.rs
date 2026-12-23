@@ -79,6 +79,7 @@ async fn run(report: &mut Report) {
     report.check("message source keeps events", message_source().await);
     report.check("map file", map_file().await);
     report.check("map of missing file", map_missing_file().await);
+    report.check("syscall buffer still on disk", buffer_on_disk().await);
 }
 
 async fn sleep_order() -> bool {
@@ -243,6 +244,25 @@ async fn overlapping_reads() -> bool {
         }
         Either::Right(()) => false,
     }
+}
+
+/// Nothing reads this before the test, so its pages are still in the
+/// executable file when the kernel is handed a pointer into it.
+static UNTOUCHED: [u8; 0x3000] = [b'x'; 0x3000];
+
+async fn buffer_on_disk() -> bool {
+    // 16 bytes across the boundary between the two pages that lie entirely
+    // inside the array, so no other data can have brought them in
+    let base = UNTOUCHED.as_ptr() as usize;
+    let boundary = ((base + 0xfff) & !0xfff) + 0x1000 - base;
+    let source = &UNTOUCHED[boundary - 8..boundary + 8];
+
+    let (reader, writer) = create_pipe_handles();
+    let pending = exec::spawn(exec::read(reader, vec![0u8; 16], 0));
+    exec::yield_now().await;
+    let (written, _) = exec::write(writer, source, 0).await;
+    let (read, buffer) = pending.await;
+    written == Ok(16) && read == Ok(16) && buffer == [b'x'; 16]
 }
 
 async fn pipe() -> bool {

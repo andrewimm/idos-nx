@@ -7,6 +7,10 @@ use idos_api::{
 };
 
 use crate::{
+    io::async_io::{
+        ASYNC_OP_OPEN, ASYNC_OP_READ, ASYNC_OP_WRITE, FILE_OP_IOCTL, FILE_OP_MKDIR,
+        FILE_OP_RENAME, FILE_OP_RMDIR, FILE_OP_STAT, FILE_OP_UNLINK,
+    },
     io::handle::Handle,
     log::TaggedLogger,
     memory::address::{PhysicalAddress, VirtualAddress},
@@ -192,6 +196,41 @@ fn log_syscall(registers: &FullSavedRegisters) {
     ));
 }
 
+/// Brings a range of the caller's memory in from disk if needed, so that the
+/// kernel never waits for a page partway through a syscall. Returns false if
+/// a page had to be requested: the syscall must then return at once, having
+/// changed nothing, and the task issues it again when the page has arrived.
+fn user_memory_ready(registers: &mut FullSavedRegisters, address: u32, length: u32) -> bool {
+    if crate::task::paging::ensure_paged(VirtualAddress::new(address), length) {
+        return true;
+    }
+    // Steps back over the two bytes of `int 0x2b`
+    registers.eip -= 2;
+    actions::yield_coop();
+    false
+}
+
+macro_rules! require_paged {
+    ($registers:expr, $address:expr, $length:expr) => {{
+        let (address, length) = ($address as u32, $length as u32);
+        if !user_memory_ready($registers, address, length) {
+            return;
+        }
+    }};
+}
+
+/// The memory an op points to, for the op codes that carry a pointer
+fn op_buffer(op: &AsyncOp) -> Option<(u32, u32)> {
+    let args = op.args;
+    match op.op_code & 0xffff {
+        ASYNC_OP_OPEN | ASYNC_OP_READ | ASYNC_OP_WRITE | FILE_OP_STAT | FILE_OP_MKDIR
+        | FILE_OP_RMDIR | FILE_OP_UNLINK => Some((args[0], args[1])),
+        FILE_OP_RENAME => Some((args[0], (args[2] & 0xffff) + (args[2] >> 16))),
+        FILE_OP_IOCTL => Some((args[1], args[2])),
+        _ => None,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
     log_syscall(registers);
@@ -246,6 +285,7 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
             // ebx: task id to add the args to
             // ecx: virtual address of the start of the buffer
             // edx: length of the buffer in bytes
+            require_paged!(registers, registers.ecx, registers.edx);
             let task_id = TaskID::new(registers.ebx);
             match get_task(task_id) {
                 Some(task_lock) => {
@@ -263,7 +303,9 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
         0x06 => {
             // load executable
             use idos_api::syscall::exec::{ExecRequest, Loader};
+            require_paged!(registers, registers.ebx, core::mem::size_of::<ExecRequest>());
             let request = unsafe { &*(registers.ebx as *const ExecRequest) };
+            require_paged!(registers, request.path_ptr, request.path_len);
             let path = unsafe {
                 core::str::from_utf8_unchecked(core::slice::from_raw_parts(
                     request.path_ptr as *const u8,
@@ -289,6 +331,7 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
             // In order for that to work, we need to save the registers now.
             // If a GPF is found to have started in the VM, we can restore the
             // registers and IRET, returning to the callsite in userspace.
+            require_paged!(registers, registers.ebx, core::mem::size_of::<VMRegisters>());
             let regs_ptr = registers.ebx as *mut VMRegisters;
             let irq_mask = registers.ecx;
             crate::task::actions::vm::enter_vm86_mode(registers, regs_ptr, irq_mask);
@@ -302,6 +345,11 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
         0x09 => {
             // modify LDT descriptor
             let selector = registers.ebx;
+            require_paged!(
+                registers,
+                registers.ecx,
+                core::mem::size_of::<idos_api::compat::LdtDescriptorParams>()
+            );
             let params_ptr = registers.ecx as *const idos_api::compat::LdtDescriptorParams;
             registers.eax = actions::ldt::ldt_modify(selector, params_ptr);
         }
@@ -317,6 +365,7 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
             // ring 3 protected mode using LDT selectors. When the DPMI code
             // faults, the GPF handler restores this context and it appears
             // as though the syscall returned with the exit reason in eax.
+            require_paged!(registers, registers.ebx, core::mem::size_of::<VMRegisters>());
             let regs_ptr = registers.ebx as *mut VMRegisters;
             crate::task::actions::vm::enter_protected_mode(registers, regs_ptr);
         }
@@ -325,8 +374,12 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
         0x10 => {
             // submit async io op
             let handle = Handle::new(registers.ebx as usize);
+            require_paged!(registers, registers.ecx, core::mem::size_of::<AsyncOp>());
             let op_ptr = registers.ecx as *const AsyncOp;
             let op = unsafe { &*op_ptr };
+            if let Some((buffer, length)) = op_buffer(op) {
+                require_paged!(registers, buffer, length);
+            }
             let wake_set = match registers.edx {
                 0xffff_ffff => None,
                 edx => Some(Handle::new(edx as usize)),
@@ -340,6 +393,7 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
         0x11 => {
             // send message
             let send_to = TaskID::new(registers.ebx);
+            require_paged!(registers, registers.ecx, core::mem::size_of::<Message>());
             let message_ptr = registers.ecx as *const Message;
             let message = unsafe { &*message_ptr };
             let expiration = registers.edx;
@@ -360,6 +414,7 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
         }
         0x13 => {
             // futex wait
+            require_paged!(registers, registers.ebx, 4);
             let address = VirtualAddress::new(registers.ebx);
             let value = registers.ecx;
             let timeout = match registers.edx {
@@ -370,6 +425,7 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
         }
         0x14 => {
             // futex wake
+            require_paged!(registers, registers.ebx, 4);
             let address = VirtualAddress::new(registers.ebx);
             let count = registers.ecx;
             crate::sync::futex::futex_wake(address, count)
@@ -391,8 +447,10 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
         0x17 => {
             // drain wake set
             let handle = Handle::new(registers.ebx as usize);
+            require_paged!(registers, registers.ecx, core::mem::size_of::<WakeBatchParams>());
             let params_ptr = registers.ecx as *const WakeBatchParams;
             let params = unsafe { &*params_ptr };
+            require_paged!(registers, params.buffer_ptr, params.buffer_len * 4);
             let timeout = match params.timeout {
                 0xffff_ffff => None,
                 t => Some(t),
@@ -484,7 +542,7 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
                     // For contiguous (IsaDma) allocations, trigger paging
                     // immediately so all frames are allocated now.
                     if registers.edx == 0xffff_fffe {
-                        crate::task::paging::page_on_demand(vaddr);
+                        crate::task::paging::page_on_demand_in_kernel(vaddr);
                     }
                     registers.eax = vaddr.into();
                 }
@@ -497,8 +555,11 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
         0x31 => {
             // map file
             use idos_api::syscall::memory::FileMapping;
+            require_paged!(registers, registers.ebx, core::mem::size_of::<FileMapping>());
+            require_paged!(registers, registers.ecx, core::mem::size_of::<AsyncOp>());
             let mapping_ptr = registers.ebx as *const FileMapping;
             let mapping = unsafe { &*mapping_ptr };
+            require_paged!(registers, mapping.path_ptr, mapping.path_len);
 
             let address = match mapping.virtual_address {
                 0xffff_ffff => None,
@@ -568,6 +629,7 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
         0x50 => {
             // register filesystem driver
             // ebx = pointer to name string, ecx = name length
+            require_paged!(registers, registers.ebx, registers.ecx);
             let name_ptr = registers.ebx as *const u8;
             let name_len = registers.ecx as usize;
             let name = unsafe {
@@ -580,6 +642,7 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
         0x51 => {
             // register device driver
             // ebx = pointer to name string, ecx = name length
+            require_paged!(registers, registers.ebx, registers.ecx);
             let name_ptr = registers.ebx as *const u8;
             let name_len = registers.ecx as usize;
             let name = unsafe {
@@ -592,6 +655,8 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
         0x52 => {
             // register network device
             // ebx = path_ptr, ecx = path_len, edx = mac_ptr (6 bytes)
+            require_paged!(registers, registers.ebx, registers.ecx);
+            require_paged!(registers, registers.edx, 6);
             let path_ptr = registers.ebx as *const u8;
             let path_len = registers.ecx as usize;
             let mac_ptr = registers.edx as *const u8;
@@ -610,6 +675,11 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
             // query PCI device
             // ebx = pointer to PciDeviceQuery struct
             // Returns eax = 0 on success, 0xffff_ffff if not found
+            require_paged!(
+                registers,
+                registers.ebx,
+                core::mem::size_of::<idos_api::syscall::pci::PciDeviceQuery>()
+            );
             let query_ptr = registers.ebx as *mut idos_api::syscall::pci::PciDeviceQuery;
             let query = unsafe { &mut *query_ptr };
             let devices = crate::hardware::pci::get_bus_devices();
@@ -652,7 +722,7 @@ pub extern "C" fn _syscall_inner(registers: &mut FullSavedRegisters) {
             // Returns: eax = vaddr, ebx = paddr
             let size = registers.ebx;
             match map_memory(None, size, MemoryBacking::IsaDma) {
-                Ok(vaddr) => match crate::task::paging::page_on_demand(vaddr) {
+                Ok(vaddr) => match crate::task::paging::page_on_demand_in_kernel(vaddr) {
                     Some(paddr) => {
                         registers.eax = vaddr.into();
                         registers.ebx = paddr.into();

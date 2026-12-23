@@ -58,6 +58,82 @@ impl PermissionFlags {
 /// identify if it is part of the current task's memory map, and add an
 /// appropriate frame to the current page table.
 pub fn page_on_demand(address: VirtualAddress) -> Option<PhysicalAddress> {
+    match resolve_page(address)? {
+        Paged::Now(paddr) => Some(paddr),
+        Paged::Later => {
+            crate::task::actions::yield_coop();
+            maybe_get_current_physical_address(address)
+        }
+    }
+}
+
+/// `page_on_demand` for kernel code touching the current task's memory.
+/// Syscalls bring their arguments in from disk before they start (see
+/// `ensure_paged`), so needing the disk here means a pointer was missed.
+pub fn page_on_demand_in_kernel(address: VirtualAddress) -> Option<PhysicalAddress> {
+    match resolve_page(address)? {
+        Paged::Now(paddr) => Some(paddr),
+        // Kernel tasks may still wait here, and only the kernel's own tests
+        // have ones that map files
+        #[cfg(test)]
+        Paged::Later => {
+            crate::task::actions::yield_coop();
+            maybe_get_current_physical_address(address)
+        }
+        #[cfg(not(test))]
+        Paged::Later => {
+            crate::kprint!(
+                "SEGFAULT: kernel needed {:?} from disk for {:?}\n",
+                address,
+                get_current_id()
+            );
+            crate::task::actions::lifecycle::terminate(0);
+        }
+    }
+}
+
+/// Make sure the kernel can use a range of the current task's memory without
+/// waiting for a disk. Returns false if a page had to be requested from a
+/// driver: the task is then marked as blocked, and the caller has to give up
+/// and start over once it runs again. Only one page is requested at a time.
+pub fn ensure_paged(start: VirtualAddress, length: u32) -> bool {
+    if length == 0 {
+        return true;
+    }
+    let last_page = start.as_u32().saturating_add(length - 1) & 0xfffff000;
+    let mut page = start.as_u32() & 0xfffff000;
+    loop {
+        let address = VirtualAddress::new(page);
+        if maybe_get_current_physical_address(address).is_none() {
+            let file_backed = matches!(
+                get_current_task()
+                    .read()
+                    .memory_mapping
+                    .get_mapping_containing_address(&address)
+                    .map(|region| &region.backed_by),
+                Some(MemoryBacking::FileBacked { .. })
+            );
+            if file_backed {
+                if let Some(Paged::Later) = resolve_page(address) {
+                    return false;
+                }
+            }
+        }
+        if page == last_page {
+            return true;
+        }
+        page += 0x1000;
+    }
+}
+
+enum Paged {
+    Now(PhysicalAddress),
+    /// A driver has been asked for the page, and the current task is marked
+    /// as blocked until it has been mapped
+    Later,
+}
+
+fn resolve_page(address: VirtualAddress) -> Option<Paged> {
     let task_lock = get_current_task();
 
     let mem_mapping = task_lock
@@ -134,7 +210,7 @@ pub fn page_on_demand(address: VirtualAddress) -> Option<PhysicalAddress> {
                         address.prev_page_barrier(),
                         flags,
                     );
-                    return Some(paddr);
+                    return Some(Paged::Now(paddr));
                 }
             }
 
@@ -165,14 +241,13 @@ pub fn page_on_demand(address: VirtualAddress) -> Option<PhysicalAddress> {
                     // blocked until finish_page_in has mapped the page, or
                     // has terminated the task because the page-in failed.
                     let _ = allocated_frame.to_physical_address();
-                    crate::task::actions::yield_coop();
-                    return maybe_get_current_physical_address(address);
+                    return Some(Paged::Later);
                 }
             }
         }
     };
 
-    Some(frame_start + local_offset)
+    Some(Paged::Now(frame_start + local_offset))
 }
 
 /// Create a new page directory, copying the kernel-space entries from the
@@ -390,7 +465,7 @@ pub fn get_current_physical_address(vaddr: VirtualAddress) -> Option<PhysicalAdd
     if let Some(paddr) = maybe_get_current_physical_address(vaddr) {
         return Some(paddr);
     }
-    page_on_demand(vaddr)
+    page_on_demand_in_kernel(vaddr)
 }
 
 /// Similar to `get_current_physical_address(vaddr)`, but does not allocate
