@@ -12,8 +12,8 @@ use crate::task::paging::get_current_physical_address;
 /// which need not be next to each other, and holds a reference on each so
 /// that a frame the task has since unmapped is not handed to anyone else.
 ///
-/// Frames that aren't reference counted (direct mappings and DMA blocks) are
-/// used without one: they are never returned to the allocator.
+/// Frames that aren't reference counted (direct mappings of device memory)
+/// are used without one: they are never returned to the allocator.
 pub struct UserBuffer {
     frames: Vec<PhysicalAddress>,
     /// Where the range starts within the first frame

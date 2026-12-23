@@ -193,9 +193,10 @@ pub fn tracked_frame_reference_count(paddr: PhysicalAddress) -> Option<usize> {
 /// Release a tracked frame of physical memory. This will decrement the refcount
 /// for the frame, and only actually free it back to the allocator if the
 /// refcount reaches zero.
-/// If the frame was not allocated with tracking, this will simply free it.
+/// A frame that was not allocated with tracking is left alone: it is either
+/// device memory, or belongs to the kernel, which frees it some other way.
 /// Returns `Ok(true)` if the frame was actually freed, and `Ok(false)` if it is
-/// still being tracked or was not tracked at all. Returns an error if there was
+/// still referenced or was not tracked at all. Returns an error if there was
 /// an issue freeing the frame.
 pub fn release_tracked_frame(frame: AllocatedFrame) -> Result<bool, BitmapError> {
     let phys_addr = frame.to_physical_address();
@@ -226,6 +227,19 @@ pub fn allocate_frames(count: usize) -> Result<AllocatedFrame, BitmapError> {
             .map(|range| range.get_starting_address())
     });
     first_frame_address.map(|addr| AllocatedFrame::new(addr))
+}
+
+/// Allocates a contiguous range of frames, with an entry in the refcount
+/// tracker for each. The range does not have to be given back in one piece:
+/// each frame is freed when its last reference is released.
+pub fn allocate_frames_with_tracking(count: usize) -> Result<AllocatedFrame, BitmapError> {
+    let allocated_range = allocate_frames(count)?;
+    let start = allocated_range.peek_address();
+    let mut tracker = FRAME_REF_TRACKER.lock();
+    for index in 0..count {
+        tracker.add_reference(start + index as u32 * FRAME_SIZE);
+    }
+    Ok(allocated_range)
 }
 
 /// DANGEROUSLY release a single frame of physical memory back to the allocator.

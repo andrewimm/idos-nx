@@ -405,6 +405,21 @@ mod tests {
     }
 
     #[test_case]
+    fn dma_frames_are_freed_on_unmap() {
+        use crate::memory::physical::{tracked_frame_reference_count, with_allocator};
+
+        let free_frames = || with_allocator(|allocator| allocator.get_free_frame_count());
+        let range = super::DmaRange::with_page_count(4).unwrap();
+        for page in 0..4 {
+            let frame = range.paddr_start + page * 0x1000;
+            assert_eq!(tracked_frame_reference_count(frame), Some(1));
+        }
+        let free_while_mapped = free_frames();
+        super::unmap_memory(range.vaddr_start, 0x4000).unwrap();
+        assert_eq!(free_frames(), free_while_mapped + 4);
+    }
+
+    #[test_case]
     fn test_mmap_file_invalid_path() {
         let result = super::map_file(None, 0x1000, "NONEXISTENT:\\FILE", 0, true);
         assert!(result.is_err());

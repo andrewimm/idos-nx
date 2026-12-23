@@ -11,7 +11,8 @@ use crate::io::filesystem::driver_page_in_file;
 use crate::memory::address::{PhysicalAddress, VirtualAddress};
 use crate::memory::physical::allocated_frame::AllocatedFrame;
 use crate::memory::physical::{
-    allocate_frame, allocate_frame_with_tracking, allocate_frames, maybe_add_frame_reference,
+    allocate_frame, allocate_frame_with_tracking, allocate_frames_with_tracking,
+    maybe_add_frame_reference,
     release_tracked_frame,
 };
 use crate::memory::virt::invalidate_page;
@@ -155,7 +156,7 @@ fn resolve_page(address: VirtualAddress) -> Option<Paged> {
             let page_count = mem_mapping.page_count();
             let map_to = mem_mapping.address;
             let allocated_range =
-                allocate_frames(page_count).expect("Failed to allocate DMA memory");
+                allocate_frames_with_tracking(page_count).expect("Failed to allocate DMA memory");
             let range_start = allocated_range.to_physical_address();
 
             for i in 0..page_count {
@@ -499,7 +500,11 @@ pub fn get_flags_for_region(region: &MemMappedRegion) -> PermissionFlags {
     }
 
     // Shared file-backed mappings are read-only since multiple tasks share
-    // the same physical frame
+    // the same physical frame.
+    // This only stops writes from the task's own code. The kernel can write
+    // to these pages, and can be told to write to an otherwise read-only
+    // buffer. UserBuffer, message delivery, and op completion would need to
+    // be updated to fix this.
     if let MemoryBacking::FileBacked { shared: true, .. } = region.backed_by {
         flags &= !PermissionFlags::WRITE_ACCESS;
     }
