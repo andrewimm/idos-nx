@@ -5,13 +5,12 @@ use idos_api::io::error::{IoError, IoResult};
 use crate::io::async_io::IOType;
 use crate::io::provider::socket::SocketIOProvider;
 use crate::io::provider::IOProvider;
-use crate::memory::address::{PhysicalAddress, VirtualAddress};
-use crate::memory::virt::scratch::UnmappedPage;
+use crate::memory::address::VirtualAddress;
+use crate::memory::user_buffer::UserBuffer;
 use crate::net::resident::net_respond;
 use crate::net::socket::listen::complete_op;
 use crate::net::socket::AsyncCallback;
 use crate::task::map::get_task;
-use crate::task::paging::get_current_physical_address;
 
 use super::super::super::socket::{port::SocketPort, SocketId};
 use super::super::ipv4::Ipv4Address;
@@ -50,8 +49,7 @@ pub enum TcpAction {
 }
 
 struct PendingRead {
-    buffer_paddr: PhysicalAddress,
-    buffer_len: usize,
+    buffer: UserBuffer,
     callback: AsyncCallback,
 }
 
@@ -202,28 +200,7 @@ impl TcpConnection {
                     net_respond(remote_addr, ack);
                     return;
                 }
-                if self.pending_reads.is_empty() {
-                    self.available_data.extend_from_slice(data);
-                } else {
-                    // copy the buffer directly to the read buffer
-                    let read = self.pending_reads.pop_front().unwrap();
-                    let buffer_offset = read.buffer_paddr.as_u32() & 0xfff;
-                    let mapping = UnmappedPage::map(read.buffer_paddr & 0xfffff000);
-                    let buffer_ptr = (mapping.virtual_address() + buffer_offset).as_ptr_mut::<u8>();
-                    let page_remaining = 0x1000 - buffer_offset as usize;
-                    let usable_len = read.buffer_len.min(page_remaining);
-                    let buffer =
-                        unsafe { core::slice::from_raw_parts_mut(buffer_ptr, usable_len) };
-                    let write_length = data.len().min(buffer.len());
-
-                    buffer[..write_length].copy_from_slice(&data[..write_length]);
-
-                    // Save any data that didn't fit for the next read
-                    if write_length < data.len() {
-                        self.available_data.extend_from_slice(&data[write_length..]);
-                    }
-                    complete_op(read.callback, Ok(write_length as u32));
-                }
+                self.deliver(data);
 
                 self.last_sequence_received = u32::from_be(header.sequence_number) + data.len() as u32;
 
@@ -249,24 +226,7 @@ impl TcpConnection {
                     if actual_seq != self.last_sequence_received {
                         // Out-of-order FIN+data — discard data but still process the FIN below
                     } else {
-                        if self.pending_reads.is_empty() {
-                            self.available_data.extend_from_slice(data);
-                        } else {
-                            let read = self.pending_reads.pop_front().unwrap();
-                            let buffer_offset = read.buffer_paddr.as_u32() & 0xfff;
-                            let mapping = UnmappedPage::map(read.buffer_paddr & 0xfffff000);
-                            let buffer_ptr = (mapping.virtual_address() + buffer_offset).as_ptr_mut::<u8>();
-                            let page_remaining = 0x1000 - buffer_offset as usize;
-                            let usable_len = read.buffer_len.min(page_remaining);
-                            let buffer =
-                                unsafe { core::slice::from_raw_parts_mut(buffer_ptr, usable_len) };
-                            let write_length = data.len().min(buffer.len());
-                            buffer[..write_length].copy_from_slice(&data[..write_length]);
-                            if write_length < data.len() {
-                                self.available_data.extend_from_slice(&data[write_length..]);
-                            }
-                            complete_op(read.callback, Ok(write_length as u32));
-                        }
+                        self.deliver(data);
                         self.last_sequence_received = u32::from_be(header.sequence_number) + data.len() as u32;
                     }
                 }
@@ -451,12 +411,79 @@ impl TcpConnection {
             return Some(Ok(0));
         }
         let buffer_vaddr = VirtualAddress::new(buffer.as_ptr() as u32);
-        let buffer_paddr = get_current_physical_address(buffer_vaddr).unwrap();
-        self.pending_reads.push_back(PendingRead {
-            buffer_paddr,
-            buffer_len: buffer.len(),
-            callback,
-        });
+        let Some(buffer) = UserBuffer::capture(buffer_vaddr, buffer.len()) else {
+            return Some(Err(IoError::InvalidArgument));
+        };
+        self.pending_reads.push_back(PendingRead { buffer, callback });
         None
+    }
+
+    /// Hand received bytes to the oldest waiting read, or keep them for the
+    /// next one. Whatever does not fit in a waiting read's buffer is kept.
+    fn deliver(&mut self, data: &[u8]) {
+        let Some(read) = self.pending_reads.pop_front() else {
+            self.available_data.extend_from_slice(data);
+            return;
+        };
+        let delivered = read.buffer.write_at(0, data);
+        self.available_data.extend_from_slice(&data[delivered..]);
+        complete_op(read.callback, Ok(delivered as u32));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TcpConnection;
+    use crate::io::async_io::AsyncOpID;
+    use crate::net::protocol::ipv4::Ipv4Address;
+    use crate::net::socket::{port::SocketPort, SocketId};
+    use crate::task::actions::memory::{map_memory, unmap_memory};
+    use crate::task::id::TaskID;
+    use crate::task::memory::MemoryBacking;
+
+    fn connection() -> TcpConnection {
+        TcpConnection::new(
+            SocketId::new(1),
+            SocketPort::new(4000),
+            Ipv4Address([10, 0, 2, 2]),
+            SocketPort::new(5000),
+            true,
+            None,
+        )
+    }
+
+    /// Names no task, so completing a read only fills its buffer
+    fn nobody() -> (TaskID, u32, AsyncOpID) {
+        (TaskID::new(0xffff_0000), 0, AsyncOpID::new(0))
+    }
+
+    #[test_case]
+    fn waiting_read_is_filled_across_pages() {
+        let region = map_memory(None, 0x2000, MemoryBacking::FreeMemory).unwrap();
+        let start = region + 0x1000 - 100;
+        let read_buffer = unsafe { core::slice::from_raw_parts_mut(start.as_ptr_mut::<u8>(), 2000) };
+        let segment: alloc::vec::Vec<u8> = (0..1400).map(|i| (i % 251) as u8).collect();
+
+        let mut connection = connection();
+        assert!(connection.read(read_buffer, nobody()).is_none());
+        connection.deliver(&segment);
+
+        let received = unsafe { core::slice::from_raw_parts(start.as_ptr::<u8>(), 1400) };
+        assert_eq!(received, &segment[..]);
+        assert!(connection.available_data.is_empty());
+        unmap_memory(region, 0x2000).unwrap();
+    }
+
+    #[test_case]
+    fn data_past_a_waiting_read_is_kept() {
+        let mut read_buffer = [0u8; 50];
+        let segment: alloc::vec::Vec<u8> = (0..80u8).collect();
+
+        let mut connection = connection();
+        assert!(connection.read(&mut read_buffer, nobody()).is_none());
+        connection.deliver(&segment);
+
+        assert_eq!(&read_buffer[..], &segment[..50]);
+        assert_eq!(&connection.available_data[..], &segment[50..]);
     }
 }

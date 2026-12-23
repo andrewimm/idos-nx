@@ -14,6 +14,7 @@ use crate::{
     },
 };
 use alloc::collections::BTreeMap;
+use idos_api::io::error::IoError;
 use idos_api::io::AsyncOp;
 use idos_api::ipc::Message;
 use spin::RwLock;
@@ -63,19 +64,34 @@ impl MessageIOProvider {
                 (entry.remove(), packet)
             };
             let (sender, message) = packet.open();
-            Self::copy_message(op.args[0], message);
+            Self::copy_message(op.args[0], op.args[1], message);
             op.complete(sender.into());
         }
     }
 
-    pub fn copy_message(message_paddr: u32, message: Message) {
-        let phys_frame_start = message_paddr & 0xfffff000;
-        let unmapped_phys = PhysicalAddress::new(phys_frame_start);
-        let unmapped_page = UnmappedPage::map(unmapped_phys);
-        let message_offset = message_paddr & 0xfff;
+    /// Write a message to the buffer recorded by `add_op`: the physical
+    /// address of its first byte, and the frame holding its last byte.
+    pub fn copy_message(first_paddr: u32, last_frame: u32, message: Message) {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                &message as *const Message as *const u8,
+                core::mem::size_of::<Message>(),
+            )
+        };
+        let offset = (first_paddr & 0xfff) as usize;
+        let in_first_frame = bytes.len().min(0x1000 - offset);
+        Self::copy_to_frame(first_paddr & 0xfffff000, offset, &bytes[..in_first_frame]);
+        Self::copy_to_frame(last_frame, 0, &bytes[in_first_frame..]);
+    }
+
+    fn copy_to_frame(frame: u32, offset: usize, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let page = UnmappedPage::map(PhysicalAddress::new(frame));
         unsafe {
-            let ptr = (unmapped_page.virtual_address() + message_offset).as_ptr_mut::<Message>();
-            core::ptr::write_volatile(ptr, message);
+            let ptr = page.virtual_address().as_ptr_mut::<u8>().add(offset);
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
         }
     }
 }
@@ -88,28 +104,29 @@ impl IOProvider for MessageIOProvider {
         args: [u32; 3],
         wake_set: Option<Handle>,
     ) -> AsyncOpID {
-        // convert the virtual address of the message pointer to a physical
-        // address
-        // TODO: if the message spans two physical pages, we're gonna have a problem!
-        let message_size = core::mem::size_of::<Message>() as u32;
-        if (args[0] & 0xfffff000) != ((args[0] + message_size) & 0xfffff000) {
-            panic!("Messages can't bridge multiple pages (yet)");
-        }
-        let message_virt = VirtualAddress::new(args[0]);
-        let message_phys = get_current_physical_address(message_virt)
-            .expect("Tried to reference unmapped address");
-
         let id = self.id_gen.next_id();
         let mut unmapped =
             UnmappedAsyncOp::from_op(op, args, wake_set.map(|handle| (get_current_id(), handle)));
-        unmapped.args[0] = message_phys.as_u32();
-
-        self.pending_ops.write().insert(id, unmapped);
 
         if op.op_code & 0xffff == ASYNC_OP_READ {
+            // The message is written when one arrives, which can be from
+            // another task, so the buffer is recorded as the frames behind
+            // it. A message is smaller than a page and can lie across two.
+            let last_byte = args[0].wrapping_add(core::mem::size_of::<Message>() as u32 - 1);
+            let frames = get_current_physical_address(VirtualAddress::new(args[0]))
+                .zip(get_current_physical_address(VirtualAddress::new(last_byte)));
+            let Some((first, last)) = frames else {
+                unmapped.complete(Into::<u32>::into(IoError::InvalidArgument) | 0x80000000);
+                return id;
+            };
+            unmapped.args[0] = first.as_u32();
+            unmapped.args[1] = last.as_u32() & 0xfffff000;
+            self.pending_ops.write().insert(id, unmapped);
             self.check_messages();
             return id;
         }
+
+        self.pending_ops.write().insert(id, unmapped);
 
         match self.run_op(provider_index, id) {
             Some(result) => {
@@ -133,5 +150,58 @@ impl IOProvider for MessageIOProvider {
 
     fn remove_op(&self, id: AsyncOpID) -> Option<UnmappedAsyncOp> {
         self.pending_ops.write().remove(&id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::io::async_io::ASYNC_OP_READ;
+    use crate::task::actions::handle::open_message_queue;
+    use crate::task::actions::io::{close_sync, io_sync};
+    use crate::task::actions::memory::{map_memory, unmap_memory};
+    use crate::task::actions::send_message;
+    use crate::task::memory::MemoryBacking;
+    use crate::task::switching::get_current_id;
+    use idos_api::ipc::Message;
+
+    /// Receive a message into a buffer that starts `before_boundary` bytes
+    /// ahead of a page boundary
+    fn receive_at(before_boundary: u32) {
+        let size = core::mem::size_of::<Message>() as u32;
+        let region = map_memory(None, 0x2000, MemoryBacking::FreeMemory).unwrap();
+        let buffer = region + 0x1000 - before_boundary;
+        let sent = Message {
+            message_type: 0x1234,
+            unique_id: 0x5678,
+            args: [1, 2, 3, 4, 5, 6],
+        };
+        let messages = open_message_queue();
+        send_message(get_current_id(), sent, 0xffffffff);
+        io_sync(messages, ASYNC_OP_READ, buffer.as_u32(), size, 0).unwrap();
+        let received = unsafe { core::ptr::read(buffer.as_ptr::<Message>()) };
+        assert_eq!(received, sent);
+        unmap_memory(region, 0x2000).unwrap();
+    }
+
+    #[test_case]
+    fn message_buffer_across_two_pages() {
+        receive_at(12);
+    }
+
+    #[test_case]
+    fn message_buffer_ending_on_page_boundary() {
+        receive_at(core::mem::size_of::<Message>() as u32);
+    }
+
+    #[test_case]
+    fn message_read_into_unmapped_memory_fails() {
+        let size = core::mem::size_of::<Message>() as u32;
+        let messages = open_message_queue();
+        assert!(io_sync(messages, ASYNC_OP_READ, 0x7000_0000, size, 0).is_err());
+    }
+
+    #[test_case]
+    fn message_queue_close_does_not_need_a_buffer() {
+        let _ = close_sync(open_message_queue());
     }
 }

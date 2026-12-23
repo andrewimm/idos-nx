@@ -44,6 +44,14 @@ pub fn untrack_file_backed_page(
     tracker.remove(&(driver_id, mapping_token, offset_in_file));
 }
 
+/// Forget a shared page by its frame, for when the frame was freed by
+/// something that doesn't know which file it came from.
+pub fn untrack_file_backed_frame(paddr: PhysicalAddress) {
+    FILE_BACKED_PAGE_TRACKER
+        .write()
+        .retain(|_, tracked| *tracked != paddr);
+}
+
 /// MemMappedRegion represents a section of memory that has been mapped to a
 /// Task.
 #[derive(Clone)]

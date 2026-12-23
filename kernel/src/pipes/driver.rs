@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -10,10 +10,9 @@ use crate::files::path::Path;
 use crate::io::driver::kernel_driver::KernelDriver;
 use crate::io::filesystem::driver::AsyncIOCallback;
 use crate::io::filesystem::driver::DriverID;
-use crate::memory::address::{PhysicalAddress, VirtualAddress};
-use crate::memory::virt::scratch::UnmappedPage;
+use crate::memory::address::VirtualAddress;
+use crate::memory::user_buffer::UserBuffer;
 use crate::task::map::get_task;
-use crate::task::paging::get_current_physical_address;
 
 pub static PIPES: RwLock<SlotList<Pipe>> = RwLock::new(SlotList::new());
 pub static OPEN_PIPES: RwLock<SlotList<PipeEnd>> = RwLock::new(SlotList::new());
@@ -39,7 +38,7 @@ const BUFFER_SIZE: usize = 512;
 /// and I'd rather unblock it and move onto other things.
 pub struct Pipe {
     read_callback: RwLock<Option<AsyncIOCallback>>,
-    read_ptr: AtomicU32,
+    read_buffer: RwLock<Option<UserBuffer>>,
     read_len: AtomicUsize,
     read_progress: AtomicUsize,
 
@@ -64,7 +63,7 @@ impl Pipe {
         }
         Self {
             read_callback: RwLock::new(None),
-            read_ptr: AtomicU32::new(0),
+            read_buffer: RwLock::new(None),
             read_len: AtomicUsize::new(0),
             read_progress: AtomicUsize::new(0),
 
@@ -91,7 +90,8 @@ impl Pipe {
     /// If it can be immediately filled, it returns Some number of bytes read,
     /// so that the caller can immediately resolve the file operation
     /// associated with this read.
-    pub fn read(&self, buffer: &mut [u8], read_mode: ReadMode) -> Option<usize> {
+    /// Fails if it would have to wait and the buffer is not mapped memory.
+    pub fn read(&self, buffer: &mut [u8], read_mode: ReadMode) -> Result<Option<usize>, IoError> {
         // Taken before any pipe state is read: a write on another core must
         // see either none or all of a blocking read's registration.
         let pipe_buffer = self.pipe_buffer.write();
@@ -103,7 +103,7 @@ impl Pipe {
             // if the buffer has been filled, complete the request immediately
             if written == buffer.len() {
                 self.write_tail.store(write_tail, Ordering::SeqCst);
-                return Some(written);
+                return Ok(Some(written));
             }
             // if the buffer has been emptied, block until a future write
             if written >= available_data {
@@ -117,21 +117,20 @@ impl Pipe {
         self.write_tail.store(write_tail, Ordering::SeqCst);
 
         if let ReadMode::Blocking(callback) = read_mode {
+            let address = VirtualAddress::new(buffer.as_ptr() as u32);
+            let target =
+                UserBuffer::capture(address, buffer.len()).ok_or(IoError::InvalidArgument)?;
             self.read_len.store(buffer.len(), Ordering::SeqCst);
             self.read_progress.store(written, Ordering::SeqCst);
-            let read_ptr =
-                get_current_physical_address(VirtualAddress::new(buffer.as_ptr() as u32))
-                    .unwrap()
-                    .as_u32();
-            self.read_ptr.store(read_ptr, Ordering::SeqCst);
+            self.read_buffer.write().replace(target);
 
             if let Some(_) = self.read_callback.write().replace(callback) {
                 panic!("Pipe: mutiple parallel reads should not be possible");
             }
 
-            None
+            Ok(None)
         } else {
-            Some(written)
+            Ok(Some(written))
         }
     }
 
@@ -162,37 +161,13 @@ impl Pipe {
 
         let callback = if read_len > 0 {
             // write directly to the read buffer, rather than the pipe
-            let read_ptr = self.read_ptr.load(Ordering::SeqCst);
-
-            // TODO: implement some kind of shared buffer reference that
-            // contains between 1 and 2 physical frames
-            let buffer_page = UnmappedPage::map(PhysicalAddress::new(read_ptr & 0xfffff000));
-            if (read_ptr & 0xfff) + (read_len as u32) > 0x1000 {
-                panic!("Read buffer is too large to fit in one scratch page");
-            }
-
-            let read_buffer = unsafe {
-                let ptr = buffer_page
-                    .virtual_address()
-                    .as_ptr_mut::<u8>()
-                    .add((read_ptr as usize) & 0xfff);
-                core::slice::from_raw_parts_mut(ptr, read_len)
-            };
-
-            loop {
-                if read_progress >= read_len {
-                    break;
-                }
-                if written >= buffer.len() {
-                    break;
-                }
-                read_buffer[read_progress] = buffer[written];
-
-                read_progress += 1;
-                written += 1;
+            if let Some(target) = self.read_buffer.read().as_ref() {
+                written = target.write_at(read_progress, buffer);
+                read_progress += written;
             }
             self.read_progress.store(read_progress, Ordering::SeqCst);
             if read_progress >= read_len {
+                self.read_buffer.write().take();
                 self.read_callback.write().take().map(|cb| (read_len, cb))
             } else {
                 None
@@ -285,10 +260,15 @@ impl PipeDriver {
         if !pipe.is_write_open() {
             // if the write end is not open, flush any remaining contents
             // and then allow the read to complete without blocking
-            return Some(Ok(pipe.read(buffer, ReadMode::NonBlocking).unwrap() as u32));
+            return Some(
+                pipe.read(buffer, ReadMode::NonBlocking)
+                    .map(|bytes_read| bytes_read.unwrap_or(0) as u32),
+            );
         }
-        pipe.read(buffer, ReadMode::Blocking(io_callback))
-            .map(|bytes_read| Ok(bytes_read as u32))
+        match pipe.read(buffer, ReadMode::Blocking(io_callback)) {
+            Ok(bytes_read) => bytes_read.map(|count| Ok(count as u32)),
+            Err(error) => Some(Err(error)),
+        }
     }
 
     fn write(pipe_index: usize, buffer: &[u8]) -> Option<IoResult> {
@@ -442,7 +422,7 @@ mod tests {
             &mut read_buffer,
             ReadMode::Blocking((TaskID::new(0), 0, AsyncOpID::new(0))),
         );
-        assert_eq!(read_result, Some(3));
+        assert_eq!(read_result, Ok(Some(3)));
         assert_eq!(read_buffer, [0xaa, 0xbb, 0xcc]);
 
         pipe.write(&write_buffer);
@@ -450,7 +430,7 @@ mod tests {
             &mut read_buffer,
             ReadMode::Blocking((TaskID::new(0), 0, AsyncOpID::new(0))),
         );
-        assert_eq!(read_result, Some(3));
+        assert_eq!(read_result, Ok(Some(3)));
         assert_eq!(read_buffer, [0xdd, 0xaa, 0xbb]);
     }
 
@@ -462,7 +442,7 @@ mod tests {
 
         let callback = (TaskID::new(0), 1, AsyncOpID::new(2));
         let read_result = pipe.read(&mut read_buffer, ReadMode::Blocking(callback));
-        assert_eq!(read_result, None);
+        assert_eq!(read_result, Ok(None));
 
         let write_result = pipe.write(&write_buffer);
         assert_eq!(write_result, (4, Some((3, callback))));
@@ -479,7 +459,7 @@ mod tests {
 
         let callback = (TaskID::new(0), 1, AsyncOpID::new(2));
         let read_result = pipe.read(&mut read_buffer, ReadMode::Blocking(callback));
-        assert_eq!(read_result, None);
+        assert_eq!(read_result, Ok(None));
 
         let write_result = pipe.write(&write_buffer);
         assert_eq!(write_result, (3, Some((3, callback))));
@@ -495,7 +475,7 @@ mod tests {
 
         let callback = (TaskID::new(0), 1, AsyncOpID::new(2));
         let read_result = pipe.read(&mut read_buffer, ReadMode::Blocking(callback));
-        assert_eq!(read_result, None);
+        assert_eq!(read_result, Ok(None));
 
         let mut write_result = pipe.write(&write_buffer);
         assert_eq!(write_result, (2, None));
@@ -584,6 +564,55 @@ mod tests {
         let op = PendingHandleOp::new(child_handle, ASYNC_OP_READ, 0, 0, 0);
         op.submit_io();
         op.wait_for_completion();
+    }
+
+    /// A read that has to wait, into a buffer that starts `before_boundary`
+    /// bytes ahead of a page boundary
+    fn waiting_read_at(before_boundary: u32, length: usize) {
+        use crate::task::actions::memory::{map_memory, unmap_memory};
+        use crate::task::memory::MemoryBacking;
+
+        let region = map_memory(None, 0x4000, MemoryBacking::FreeMemory).unwrap();
+        let start = region + 0x1000 - before_boundary;
+        let read_buffer = unsafe { core::slice::from_raw_parts_mut(start.as_ptr_mut::<u8>(), length) };
+        let data: alloc::vec::Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
+
+        let (reader, writer) = create_pipe_handles();
+        let read_op = handle_op_read(reader, read_buffer, 0);
+        read_op.submit_io();
+        // The pipe holds 512 bytes, so a long read is fed in pieces
+        let mut sent = 0;
+        while sent < length {
+            let write_op = handle_op_write(writer, &data[sent..(sent + 300).min(length)]);
+            write_op.submit_io();
+            sent += write_op.wait_for_completion() as usize;
+        }
+        assert_eq!(read_op.wait_for_completion() as usize, length);
+        let received = unsafe { core::slice::from_raw_parts(start.as_ptr::<u8>(), length) };
+        assert_eq!(received, &data[..]);
+        unmap_memory(region, 0x4000).unwrap();
+    }
+
+    #[test_case]
+    fn waiting_read_across_a_page_boundary() {
+        waiting_read_at(8, 16);
+    }
+
+    #[test_case]
+    fn waiting_read_across_three_pages() {
+        waiting_read_at(0x10, 0x1020);
+    }
+
+    #[test_case]
+    fn waiting_read_into_unmapped_memory_fails() {
+        let (reader, _writer) = create_pipe_handles();
+        let read_buffer = unsafe { core::slice::from_raw_parts_mut(0x7000_0000 as *mut u8, 16) };
+        let read_op = handle_op_read(reader, read_buffer, 0);
+        read_op.submit_io();
+        assert_eq!(
+            read_op.wait_for_completion(),
+            0x80000000 | IoError::InvalidArgument as u32
+        );
     }
 
     #[test_case]

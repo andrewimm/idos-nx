@@ -4,10 +4,9 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use idos_api::io::error::{IoError, IoResult};
 
-use crate::memory::address::{PhysicalAddress, VirtualAddress};
-use crate::memory::virt::scratch::UnmappedPage;
+use crate::memory::address::VirtualAddress;
+use crate::memory::user_buffer::UserBuffer;
 use crate::task::map::get_task;
-use crate::task::paging::get_current_physical_address;
 
 use super::{
     super::protocol::{
@@ -21,8 +20,7 @@ use super::{
 };
 
 struct UdpPendingRead {
-    buffer_paddr: PhysicalAddress,
-    buffer_len: usize,
+    buffer: UserBuffer,
     callback: AsyncCallback,
 }
 
@@ -50,7 +48,7 @@ impl UdpListener {
         datagram.extend_from_slice(data);
 
         if let Some(read) = self.pending_reads.pop_front() {
-            let written = deliver_to_buffer(read.buffer_paddr, read.buffer_len, &datagram);
+            let written = read.buffer.write_at(0, &datagram);
             complete_op(read.callback, Ok(written as u32));
         } else {
             self.buffered_datagrams.push_back(datagram);
@@ -66,12 +64,10 @@ impl UdpListener {
             return Some(Ok(copy_len as u32));
         }
         let buffer_vaddr = VirtualAddress::new(buffer.as_ptr() as u32);
-        let buffer_paddr = get_current_physical_address(buffer_vaddr).unwrap();
-        self.pending_reads.push_back(UdpPendingRead {
-            buffer_paddr,
-            buffer_len: buffer.len(),
-            callback,
-        });
+        let Some(buffer) = UserBuffer::capture(buffer_vaddr, buffer.len()) else {
+            return Some(Err(IoError::InvalidArgument));
+        };
+        self.pending_reads.push_back(UdpPendingRead { buffer, callback });
         None
     }
 
@@ -105,20 +101,6 @@ impl UdpListener {
             None
         }
     }
-}
-
-/// Copy data into a userspace buffer via its physical address.
-/// Caps at page boundary to avoid cross-page faults.
-fn deliver_to_buffer(buffer_paddr: PhysicalAddress, buffer_len: usize, data: &[u8]) -> usize {
-    let buffer_offset = buffer_paddr.as_u32() & 0xfff;
-    let mapping = UnmappedPage::map(buffer_paddr & 0xfffff000);
-    let buffer_ptr = (mapping.virtual_address() + buffer_offset).as_ptr_mut::<u8>();
-    let page_remaining = 0x1000 - buffer_offset as usize;
-    let usable_len = buffer_len.min(page_remaining);
-    let buffer = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, usable_len) };
-    let write_length = data.len().min(buffer.len());
-    buffer[..write_length].copy_from_slice(&data[..write_length]);
-    write_length
 }
 
 pub struct PendingUdpWrite {
@@ -327,5 +309,35 @@ pub fn complete_op(callback: AsyncCallback, result: IoResult) {
     let io_entry = task_lock.read().async_io_complete(io_index);
     if let Some(entry) = io_entry {
         entry.inner().async_complete(op_id, result);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UdpListener;
+    use crate::io::async_io::AsyncOpID;
+    use crate::net::protocol::ipv4::Ipv4Address;
+    use crate::net::socket::port::SocketPort;
+    use crate::task::actions::memory::{map_memory, unmap_memory};
+    use crate::task::id::TaskID;
+    use crate::task::memory::MemoryBacking;
+
+    #[test_case]
+    fn waiting_read_gets_a_whole_datagram_across_pages() {
+        let region = map_memory(None, 0x2000, MemoryBacking::FreeMemory).unwrap();
+        let start = region + 0x1000 - 20;
+        let read_buffer = unsafe { core::slice::from_raw_parts_mut(start.as_ptr_mut::<u8>(), 200) };
+        let payload: alloc::vec::Vec<u8> = (0..100u8).collect();
+
+        let mut listener = UdpListener::new(SocketPort::new(4000));
+        // No such task, so completing the op only fills the buffer
+        let callback = (TaskID::new(0xffff_0000), 0, AsyncOpID::new(0));
+        assert!(listener.read(read_buffer, callback).is_none());
+        listener.handle_packet(Ipv4Address([10, 0, 2, 2]), 0x1234, &payload);
+
+        let received = unsafe { core::slice::from_raw_parts(start.as_ptr::<u8>(), 106) };
+        assert_eq!(&received[..6], &[10, 0, 2, 2, 0x12, 0x34]);
+        assert_eq!(&received[6..], &payload[..]);
+        unmap_memory(region, 0x2000).unwrap();
     }
 }
